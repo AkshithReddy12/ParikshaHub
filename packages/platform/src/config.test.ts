@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { ConfigError, baseEnvSchema, loadConfig, loadServiceDbEnv } from './config.js';
+import {
+  ConfigError,
+  baseEnvSchema,
+  loadConfig,
+  loadServiceDbEnv,
+  refuseLocalDefaults,
+} from './config.js';
 
 const REDIS_URL = 'redis://localhost:6379';
 
@@ -17,7 +23,23 @@ describe('loadConfig', () => {
       TEST_CONTROL_ENABLED: true,
       PORT: 8081,
       REDIS_URL,
+      DEPLOYED: false,
     });
+  });
+
+  it('refuses a public local default secret only when deployed', () => {
+    const schema = refuseLocalDefaults(baseEnvSchema.and(z.object({ SECRET: z.string() })), [
+      'SECRET',
+    ]);
+    const env = { REDIS_URL, SECRET: 'local-payment-sim-secret' };
+    expect(loadConfig(schema, env).SECRET).toBe('local-payment-sim-secret');
+    expect(() => loadConfig(schema, { ...env, DEPLOYED: 'true' })).toThrow(
+      /SECRET: must not be the local default/,
+    );
+    expect(() => loadConfig(schema, { ...env, NODE_ENV: 'production' })).toThrow(ConfigError);
+    expect(loadConfig(schema, { ...env, DEPLOYED: 'true', SECRET: 'generated' }).SECRET).toBe(
+      'generated',
+    );
   });
 
   it('treats empty values as unset', () => {

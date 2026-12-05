@@ -26,17 +26,42 @@ export class Sessions {
     private readonly ttlMs: number,
   ) {}
 
+  /**
+   * Creates a candidate login with a new candidate id and opens a session. Returns undefined when the username is
+   * taken. The username is the natural idempotency key: a retry after success gets a conflict, then logs in.
+   */
+  async register(username: string, password: string): Promise<IssuedSession | undefined> {
+    const passwordHash = await bcrypt.hash(password, 10);
+    const created = await this.db
+      .insert(appUser)
+      .values({
+        id: randomUUID(),
+        username,
+        passwordHash,
+        role: 'CANDIDATE',
+        candidateId: randomUUID(),
+      })
+      .onConflictDoNothing({ target: appUser.username })
+      .returning({ id: appUser.id });
+    if (created.length === 0) return undefined;
+    return this.#open(created[0]!.id, 'CANDIDATE');
+  }
+
   /** Checks the password and opens a session, or returns undefined (same answer for unknown user or bad password). */
   async login(username: string, password: string): Promise<IssuedSession | undefined> {
     const [user] = await this.db.select().from(appUser).where(eq(appUser.username, username));
     const ok = await bcrypt.compare(password, user?.passwordHash ?? DUMMY_HASH);
     if (!user || !ok || user.disabled) return undefined;
+    return this.#open(user.id, user.role);
+  }
+
+  async #open(userId: string, role: Identity['role']): Promise<IssuedSession> {
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(this.clock.nowMs() + this.ttlMs);
     await this.db
       .insert(session)
-      .values({ id: randomUUID(), tokenHash: hashToken(token), userId: user.id, expiresAt });
-    return { token, role: user.role, expiresAt };
+      .values({ id: randomUUID(), tokenHash: hashToken(token), userId, expiresAt });
+    return { token, role, expiresAt };
   }
 
   /** The identity behind a bearer token, if the session exists, has not expired and the user is enabled. */

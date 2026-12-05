@@ -10,8 +10,11 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@ph/application": "workspace:*",
     "@ph/echo": "workspace:*",
     "@ph/gateway": "workspace:*",
-    "@ph/platform": "workspace:*"
+    "@ph/payment": "workspace:*",
+    "@ph/platform": "workspace:*",
+    "@ph/sim-payment-gateway": "workspace:*"
   }
 }

@@ -2,7 +2,9 @@ import { sql } from 'drizzle-orm';
 import {
   bigint,
   bigserial,
+  customType,
   index,
+  integer,
   jsonb,
   pgTable,
   primaryKey,
@@ -70,4 +72,46 @@ export const projectionCursor = pgTable(
     appliedVersion: bigint('applied_version', { mode: 'number' }).notNull(),
   },
   (t) => [primaryKey({ columns: [t.aggregateType, t.aggregateId] })],
+);
+
+/** Delayed work on platform time (ADR-006): released into the outbox exactly once, never before `due_at`. */
+export const scheduledJob = pgTable(
+  'scheduled_job',
+  {
+    id: uuid('id').primaryKey(),
+    jobType: text('job_type').notNull(),
+    /** The work queue the job is released to. */
+    jobQueue: text('job_queue').notNull(),
+    /** e.g. 'reconcile:order:<id>:2'; scheduling the same key twice is a no-op. */
+    dedupKey: text('dedup_key').notNull().unique(),
+    payload: jsonb('payload').notNull(),
+    dueAt: timestamp('due_at', { withTimezone: true }).notNull(),
+    releasedAt: timestamp('released_at', { withTimezone: true }),
+    traceId: text('trace_id').notNull(),
+  },
+  (t) => [
+    index('scheduled_job_due')
+      .on(t.dueAt)
+      .where(sql`${t.releasedAt} IS NULL`),
+  ],
+);
+
+const bytea = customType<{ data: Buffer }>({ dataType: () => 'bytea' });
+
+/**
+ * Responses to requests that carried an `Idempotency-Key` (openapi.yaml): a repeat with the same key and body gets the
+ * stored response; the same key with another body is refused. Written in the request's own transaction.
+ */
+export const idempotencyKey = pgTable(
+  'idempotency_key',
+  {
+    /** Whose key: e.g. the caller's user id, so two callers never share one. */
+    scope: text('scope').notNull(),
+    key: text('key').notNull(),
+    requestHash: bytea('request_hash').notNull(),
+    statusCode: integer('status_code').notNull(),
+    body: jsonb('body').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.scope, t.key] })],
 );

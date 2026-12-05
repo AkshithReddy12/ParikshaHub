@@ -49,6 +49,10 @@ describe('gateway settings', () => {
         INTERNAL_IDENTITY_SECRET: 'a-generated-secret-value',
       }),
     ).toThrow(/DEMO_PASSWORD/);
+    // DEPLOYED=true (set on every container of a deployment) refuses them too.
+    expect(() => loadConfig(gatewayEnvSchema, { ...local, DEPLOYED: 'true' })).toThrow(
+      /INTERNAL_IDENTITY_SECRET/,
+    );
     expect(
       loadConfig(gatewayEnvSchema, {
         ...local,

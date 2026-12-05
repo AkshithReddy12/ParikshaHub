@@ -29,6 +29,8 @@ export const gatewayEnvSchema = baseEnvSchema
       LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(10),
       /** Upstream services. */
       ECHO_URL: url.optional(),
+      APPLICATION_URL: url.optional(),
+      PAYMENT_URL: url.optional(),
       /** Simulator control APIs, for PUT /test/faults/{simulator}. */
       SIMULATOR_URL_PAYMENT: url.optional(),
       SIMULATOR_URL_SMS: url.optional(),
@@ -44,12 +46,24 @@ export const gatewayEnvSchema = baseEnvSchema
     path: ['SEED_DEMO_USERS'],
     message: 'must be false when NODE_ENV=production',
   })
-  .refine((env) => !(env.TRUST_PROXY && env.INTERNAL_IDENTITY_SECRET === LOCAL_IDENTITY_SECRET), {
-    path: ['INTERNAL_IDENTITY_SECRET'],
-    message: 'must not be the local default when deployed (TRUST_PROXY=true)',
-  })
   .refine(
-    (env) => !(env.TRUST_PROXY && env.SEED_DEMO_USERS && env.DEMO_PASSWORD === LOCAL_DEMO_PASSWORD),
+    (env) =>
+      !(
+        (env.TRUST_PROXY || env.DEPLOYED) &&
+        env.INTERNAL_IDENTITY_SECRET === LOCAL_IDENTITY_SECRET
+      ),
+    {
+      path: ['INTERNAL_IDENTITY_SECRET'],
+      message: 'must not be the local default when deployed (TRUST_PROXY=true)',
+    },
+  )
+  .refine(
+    (env) =>
+      !(
+        (env.TRUST_PROXY || env.DEPLOYED) &&
+        env.SEED_DEMO_USERS &&
+        env.DEMO_PASSWORD === LOCAL_DEMO_PASSWORD
+      ),
     {
       path: ['DEMO_PASSWORD'],
       message: 'must not be the local default when deployed (TRUST_PROXY=true)',

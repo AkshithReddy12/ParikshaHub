@@ -56,6 +56,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | `https://<host>` |
 | `TEST_CONTROL_ENABLED` | `true` | `true` on the demo (admin-only, audited); `false` in real production |
 | `*_SECRET` (HMAC, QR signing, field encryption key) | demo values in `.env.example` | generated per deploy |
+| `DEPLOYED` | `false` | `true` on every container: each service refuses to start with a local default secret or key (`INTERNAL_IDENTITY_SECRET`, `GATEWAY_SIM_SECRET`, `MOBILE_ENCRYPTION_KEY`, `FIELD_ENCRYPTION_KEY`, `S3_SECRET_KEY`, `DEMO_PASSWORD`), since those are public in the repository |
 | `INTERNAL_IDENTITY_SECRET` | demo value | generated per deploy; the gateway signs the caller's identity with it and services verify it |
 | `PH_COMPONENTS` | one component per container | the bundle's components, e.g. `gateway,public-read,history` |
 | `PORT`, `PORT_<COMPONENT>` | per container | `PORT_<COMPONENT>` gives each component of a bundle its own port |
@@ -64,6 +65,15 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `TRUST_PROXY` | `false` | `true`: one trusted hop (Caddy), so the client address is the `X-Forwarded-For` entry Caddy appended, never one the client sent. Also refuses the local default `INTERNAL_IDENTITY_SECRET` and `DEMO_PASSWORD`. Only Caddy publishes a port; the gateway is not reachable from outside |
 | `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production`. Changing `DEMO_PASSWORD` and restarting the gateway rotates every demo login |
 | `<SERVICE>_URL`, `SIMULATOR_URL_<NAME>` | `http://<service>:<port>` | same |
+| `S3_BUCKET_APPLICATION` | `ph-application` (buckets created by the `objectstore-init` container) | same |
+| `MOBILE_ENCRYPTION_KEY` / `FIELD_ENCRYPTION_KEY` | 32-byte demo keys (64 hex characters) in compose | generated per deploy. The mobile key is shared with notification (events.md `mobileEnc`); the field key (government ID numbers) stays in application |
+| `EXAM_ID` / `SEED_DEMO_EXAM` | `EXAM-2026` / `true` (window 1 Nov 2026 to 15 Jan 2027 23:59:59 IST, corrections to 25 Jan) | same |
+| `GATEWAY_SIM_SECRET` | demo value | generated per deploy; HMAC key of payment callbacks (shared by payment and the gateway simulator) |
+| `PAYMENT_GATEWAY_URL` / `PAYMENT_GATEWAY_PUBLIC_URL` | `http://sim-payment-gateway:8090` / `http://localhost:8090` | same / `https://<host>/sim/payment` |
+| `PAYMENT_CALLBACK_URL` (simulator) | `http://gateway:8080/api/v1/callbacks/payment` | same |
+| `EXAM_FEE_PAISE` / `FEE_WAIVER_CATEGORIES` | `50000` / `SC,ST` | same |
+| `ORDER_TTL_MINUTES` / `STATUS_CHECK_AFTER_SECONDS` / `LATE_CHECK_AFTER_MINUTES` | `30` / `120` / `120` (platform clock) | same |
+| `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
 

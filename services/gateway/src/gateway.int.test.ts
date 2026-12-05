@@ -51,6 +51,8 @@ describe('gateway (needs the Postgres container)', () => {
       INTERNAL_IDENTITY_SECRET: SECRET,
       TEST_CONTROL_ENABLED: 'true',
       ECHO_URL: upstreamUrl,
+      APPLICATION_URL: upstreamUrl,
+      PAYMENT_URL: upstreamUrl,
       SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
       ...env,
     });
@@ -60,7 +62,11 @@ describe('gateway (needs the Postgres container)', () => {
       sessions: new Sessions(database.db, sessionClock, 30 * 60_000),
       clock,
       fetch: ((url: string, init: RequestInit) => {
-        faults.push({ url, body: JSON.parse(init.body as string) as unknown });
+        faults.push({
+          url,
+          method: init.method,
+          ...(init.body ? { body: JSON.parse(init.body as string) as unknown } : {}),
+        });
         return Promise.resolve(Response.json({ applied: true }));
       }) as typeof fetch,
     });
@@ -274,8 +280,46 @@ describe('gateway (needs the Postgres container)', () => {
       payload: { timeoutRate: 0.5 },
     });
     expect(fault.statusCode).toBe(200);
+    const release = await inject(app, {
+      method: 'POST',
+      url: '/api/v1/test/simulators/payment/release',
+      headers: admin,
+      payload: { count: 1 },
+    });
+    expect(release.statusCode).toBe(200);
+    const state = await inject(app, {
+      url: '/api/v1/test/simulators/payment/state',
+      headers: admin,
+    });
+    expect(state.statusCode).toBe(200);
+    expect(
+      (
+        await inject(app, {
+          method: 'POST',
+          url: '/api/v1/test/simulators/payment/drop-tables',
+          headers: admin,
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(422);
+    expect(
+      (
+        await inject(app, {
+          method: 'POST',
+          url: '/api/v1/test/simulators/payment/reset',
+          headers: candidate,
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(403);
     expect(faults).toEqual([
-      { url: 'http://payment-sim.test/control/faults', body: { timeoutRate: 0.5 } },
+      {
+        url: 'http://payment-sim.test/control/faults',
+        method: 'PUT',
+        body: { timeoutRate: 0.5 },
+      },
+      { url: 'http://payment-sim.test/control/release', method: 'POST', body: { count: 1 } },
+      { url: 'http://payment-sim.test/control/state', method: 'GET' },
     ]);
     const notRunning = await inject(app, {
       method: 'PUT',
@@ -284,6 +328,74 @@ describe('gateway (needs the Postgres container)', () => {
       payload: {},
     });
     expect(notRunning.statusCode).toBe(503);
+  });
+
+  it('registers a candidate once, with a fresh candidate id, and refuses reserved or taken usernames', async () => {
+    const app = gateway();
+    const register = (username: string, password = 'a-long-password') =>
+      inject(app, {
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { username, password },
+      });
+    const name = `asha.${randomUUID().slice(0, 8)}`;
+    const first = await register(name);
+    expect(first.statusCode).toBe(201);
+    const session = first.json<{ token: string; role: string }>();
+    expect(session.role).toBe('CANDIDATE');
+    const whoAmI = async (token: string) =>
+      (
+        await inject(app, { url: '/api/v1/echo', headers: { authorization: `Bearer ${token}` } })
+      ).json<{ identity: { candidateId: string } }>().identity.candidateId;
+    const candidateId = await whoAmI(session.token);
+    expect(candidateId).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await register(name)).statusCode).toBe(409);
+    expect((await register(name)).json()).toMatchObject({ error: { code: 'USERNAME_TAKEN' } });
+    expect((await register('demo.candidate')).statusCode).toBe(422);
+    expect((await register(`x${randomUUID().slice(0, 6)}`, 'short')).statusCode).toBe(422);
+    const login = await inject(app, {
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: name, password: 'a-long-password' },
+    });
+    expect(await whoAmI(login.json<{ token: string }>().token)).toBe(candidateId);
+    // Each registration is a different candidate.
+    const other = await register(`ravi.${randomUUID().slice(0, 8)}`);
+    expect(await whoAmI(other.json<{ token: string }>().token)).not.toBe(candidateId);
+  });
+
+  it('routes candidate application and payment calls, and lets the gateway callback in without a login', async () => {
+    const app = gateway();
+    const candidate = { authorization: `Bearer ${await tokenFor(app, 'CANDIDATE')}` };
+    const admin = { authorization: `Bearer ${await tokenFor(app, 'BOARD_ADMIN')}` };
+    seen.length = 0;
+    for (const url of [
+      '/me/application',
+      '/me/uploads',
+      '/me/documents',
+      '/me/fees',
+      '/me/orders/x',
+    ]) {
+      expect((await inject(app, { url: `/api/v1${url}`, headers: candidate })).statusCode).toBe(
+        200,
+      );
+      expect((await inject(app, { url: `/api/v1${url}`, headers: admin })).statusCode).toBe(403);
+    }
+    const callback = await inject(app, {
+      method: 'POST',
+      url: '/api/v1/callbacks/payment',
+      payload: { gatewayEventId: 'gev_1' },
+    });
+    expect(callback.statusCode).toBe(200);
+    expect(callback.json()).toMatchObject({ identity: null });
+    expect(seen.map((s) => (s as { url: string }).url)).toEqual([
+      '/me/application',
+      '/me/uploads',
+      '/me/documents',
+      '/me/fees',
+      '/me/orders/x',
+      '/callbacks/payment',
+    ]);
   });
 
   it('has no test-control API at all when TEST_CONTROL_ENABLED is false', async () => {

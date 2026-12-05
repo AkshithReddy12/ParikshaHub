@@ -67,7 +67,8 @@ CREATE TABLE projection_cursor (
 -- Delayed work on platform time (ADR-006).
 CREATE TABLE scheduled_job (
   id          uuid PRIMARY KEY,
-  job_type    text        NOT NULL,
+  job_type    text        NOT NULL,                  -- the job's event type, e.g. 'QueryOrderStatus'
+  job_queue   text        NOT NULL,                  -- work queue on ph.jobs, e.g. 'payment.reconcile'
   dedup_key   text        NOT NULL UNIQUE,           -- e.g. 'reconcile:order:<id>:2'
   payload     jsonb       NOT NULL,
   due_at      timestamptz NOT NULL,
@@ -79,6 +80,19 @@ CREATE INDEX scheduled_job_due ON scheduled_job (due_at) WHERE released_at IS NU
 --   SELECT ... WHERE released_at IS NULL AND due_at <= :platformNow ORDER BY due_at LIMIT n FOR UPDATE SKIP LOCKED;
 --   insert the job into the outbox; set released_at = :platformNow.
 -- A job is therefore released exactly once, and never before its due time on the platform clock.
+
+-- Idempotency-Key replay store (openapi.yaml "Idempotency"). Claimed by the insert, and the stored response is written
+-- in the same transaction as the effect: a failed attempt leaves no row, a concurrent duplicate waits on the key and
+-- then replays.
+CREATE TABLE idempotency_key (
+  scope        text        NOT NULL,                 -- e.g. 'candidate:<id>'
+  key          text        NOT NULL,
+  request_hash bytea       NOT NULL,                 -- sha256 of the canonical body; a different body → 422 IDEMPOTENCY_KEY_REUSED
+  status_code  int         NOT NULL,
+  body         jsonb       NOT NULL,
+  created_at   timestamptz NOT NULL,
+  PRIMARY KEY (scope, key)
+);
 
 -- Append-only audit, hash-chained (FR-AUD-001..003).
 CREATE TABLE audit_event (
@@ -128,9 +142,20 @@ CREATE TABLE session (
 ## 2. application
 
 ```sql
+-- The application id is reserved on the candidate's first upload, before the form is submitted, so uploads can be
+-- stored under docs/{applicationId}/... and attached later. There is no DRAFT row: `application` is written at submit.
+CREATE TABLE candidate_application (
+  exam_id         text NOT NULL,
+  candidate_id    uuid NOT NULL,
+  application_id  uuid NOT NULL UNIQUE,
+  created_at      timestamptz NOT NULL,
+  PRIMARY KEY (exam_id, candidate_id)
+);
+
 CREATE TYPE application_status AS ENUM ('DRAFT','SUBMITTED','WITHDRAWN');
+CREATE TYPE fee_status AS ENUM ('DUE','PAID','WAIVED');      -- copy of payment's obligation, from FeePaid / FeeWaived
 CREATE TABLE application (
-  id                    uuid PRIMARY KEY,
+  id                    uuid PRIMARY KEY REFERENCES candidate_application(application_id),
   exam_id               text NOT NULL,
   candidate_id          uuid NOT NULL,                       -- from gateway user
   roll_no               text UNIQUE,                         -- assigned at submit
@@ -141,7 +166,8 @@ CREATE TABLE application (
   gender                text NOT NULL,
   guardian_name         text NOT NULL,
   mobile_enc            bytea NOT NULL,
-  mobile_hash           bytea NOT NULL,
+  mobile_hash           bytea NOT NULL,                      -- keyed hash, for lookup without decrypting
+  mobile_last4          text NOT NULL,                       -- shown masked to the candidate
   whatsapp_capable      boolean NOT NULL,
   photo_id_type         text NOT NULL,
   photo_id_enc          bytea NOT NULL,
@@ -153,8 +179,9 @@ CREATE TABLE application (
   needs_ground_floor    boolean NOT NULL DEFAULT false,
   needs_scribe          boolean NOT NULL DEFAULT false,
   photo_version         int  NOT NULL DEFAULT 1,
-  photo_key             text NOT NULL,                       -- photos/{id}/v{n}.jpg
-  signature_key         text NOT NULL,
+  photo_key             text NOT NULL,                       -- photos/{id}/v{n}.{jpg|png}
+  signature_key         text NOT NULL,                       -- signatures/{id}/v{n}.{jpg|png}
+  fee_status            fee_status NOT NULL DEFAULT 'DUE',
   version               bigint NOT NULL DEFAULT 1,           -- aggregate version for events
   UNIQUE (exam_id, candidate_id),
   CHECK (NOT needs_scribe OR needs_ground_floor)             -- scribe seats are ground-floor seats (D-03)
@@ -177,8 +204,29 @@ CREATE TABLE document_type (                                  -- per exam, FR-DO
   PRIMARY KEY (exam_id, code)
 );
 CREATE TYPE doc_review AS ENUM ('PENDING_REVIEW','ACCEPTED','REJECTED');
+-- One presigned upload slot (FR-DOC-003). The browser PUTs the file to incoming/{id}; when it is attached or submitted
+-- the service checks it (present, same size and SHA-256, magic bytes match the type) and writes those bytes to
+-- object_key itself. A verified slot is final: no upload URL is issued for it again.
+CREATE TYPE upload_purpose AS ENUM ('PHOTO','SIGNATURE','DOCUMENT');
+CREATE TABLE upload (
+  id             uuid PRIMARY KEY,
+  application_id uuid NOT NULL REFERENCES candidate_application(application_id),
+  purpose        upload_purpose NOT NULL,
+  doc_type       text NOT NULL,                               -- '' for photo and signature
+  version        int  NOT NULL,
+  object_key     text NOT NULL UNIQUE,
+  content_type   text NOT NULL,
+  bytes          int  NOT NULL,
+  sha256         bytea NOT NULL,
+  created_at     timestamptz NOT NULL,
+  expires_at     timestamptz NOT NULL,                        -- of the presigned URL
+  verified_at    timestamptz,
+  UNIQUE (application_id, purpose, doc_type, version),
+  UNIQUE (application_id, purpose, doc_type, sha256)          -- the same file again = the same slot
+);
+
 CREATE TABLE application_document (
-  application_id uuid NOT NULL REFERENCES application(id),
+  application_id uuid NOT NULL REFERENCES candidate_application(application_id),
   doc_type       text NOT NULL,
   version        int  NOT NULL,
   object_key     text NOT NULL,                               -- docs/{applicationId}/{type}/v{n}
@@ -200,6 +248,7 @@ CREATE TABLE application_window (                             -- per exam, platf
   photo_cutoff_hours    int NOT NULL DEFAULT 48,
   CHECK (opens_at < closes_at AND closes_at < correction_closes_at)
 );
+CREATE SEQUENCE roll_no_seq;                                  -- roll number = 'R' || lpad(nextval, 8, '0')
 -- correction_audit = audit_event rows with action 'APPLICATION_CORRECTED' (masked before/after).
 ```
 
@@ -284,7 +333,8 @@ CREATE TABLE fee_obligation (
   status          obligation_status NOT NULL,
   paid_order_id   uuid,
   version         bigint NOT NULL DEFAULT 1,
-  UNIQUE (kind, source_id)                                    -- one obligation per application / objection
+  UNIQUE (kind, source_id),                                   -- one obligation per application / objection
+  CHECK ((status = 'PAID') = (paid_order_id IS NOT NULL))
 );
 
 CREATE TYPE order_status AS ENUM ('CREATED','PENDING','SUCCESS','FAILED');
@@ -296,7 +346,10 @@ CREATE TABLE payment_order (
   gateway_ref     text UNIQUE,
   created_at      timestamptz NOT NULL,
   expires_at      timestamptz NOT NULL,
-  resolved_at     timestamptz
+  resolved_at     timestamptz,
+  failure_reason  text,                                       -- FAILED only: GATEWAY_FAILED | EXPIRED | NO_ANSWER |
+                                                              -- AMOUNT_MISMATCH (terminal: a later success is not counted)
+  version         bigint NOT NULL DEFAULT 1                   -- PaymentReconciled aggregate version
 );
 -- D-10 / FR-PAY-003: at most one open order per obligation.
 CREATE UNIQUE INDEX one_open_order ON payment_order (obligation_id)
@@ -308,12 +361,15 @@ CREATE TABLE gateway_event (                                  -- raw, stored bef
   kind            text NOT NULL,                              -- CALLBACK | STATUS_QUERY | REFUND_CALLBACK
   reported_status text NOT NULL,
   raw             jsonb NOT NULL,
-  signature_ok    boolean NOT NULL,
+  signature_ok    boolean NOT NULL,                           -- always true: a bad signature is answered 401 and not stored,
+                                                              -- so a forged event id can never block the real one
+  outcome         text,                                       -- CHARGED | DUPLICATE_CHARGE | FAILED | NO_CHANGE |
+                                                              -- UNKNOWN_ORDER | AMOUNT_MISMATCH
   received_at     timestamptz NOT NULL,
   processed_at    timestamptz
 );
 
-CREATE TYPE ledger_kind AS ENUM ('CHARGE','DUPLICATE_CHARGE','REFUND');
+CREATE TYPE ledger_kind AS ENUM ('CHARGE','DUPLICATE_CHARGE','MISMATCHED_CHARGE','REFUND');  -- MISMATCHED_CHARGE: never counted, refunded
 CREATE TABLE ledger_entry (                                   -- append-only (trigger)
   id              uuid PRIMARY KEY,
   obligation_id   uuid NOT NULL REFERENCES fee_obligation(id),
@@ -330,7 +386,7 @@ CREATE UNIQUE INDEX one_charge_per_obligation ON ledger_entry (obligation_id)
 CREATE TYPE refund_status AS ENUM ('REQUESTED','SENT','CONFIRMED','FAILED_RETRYABLE');
 CREATE TABLE refund (
   id              uuid PRIMARY KEY,
-  source_type     text NOT NULL,                              -- 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER'
+  source_type     text NOT NULL,                              -- 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER' | 'AMOUNT_MISMATCH'
   source_id       text NOT NULL,                              -- objection id or duplicate order id
   order_id        uuid NOT NULL REFERENCES payment_order(id),
   amount_paise    bigint NOT NULL,
@@ -347,6 +403,24 @@ transaction that starts with `SELECT … FROM fee_obligation WHERE id = $1 FOR U
 inserts the `gateway_event` (conflict = already processed, stop), moves the order to `SUCCESS`, then either inserts the
 `CHARGE` ledger row and sets `paid_order_id` + `PAID` + `FeePaid` outbox row (first success), or inserts
 `DUPLICATE_CHARGE` + a `refund(source_type='DUPLICATE_ORDER')` + `DuplicateChargeDetected` (any later success).
+Status-query answers use `gateway_event_id = 'query:{orderId}:{status}'`, so the same answer is counted once however
+often the query runs. A `FAILED` order still accepts a later `SUCCESS` (D-13); after a failure one more status query is
+scheduled (`reconcile:order:{id}:late`) to catch it. A timeout is neither: the order stays `PENDING` and the
+`QueryOrderStatus` job scheduled when the order was created asks the gateway, backing off, until it answers or the
+order expires (then `FAILED`). **A success for a different amount than the order's** (only possible through a gateway fault: the checkout link
+carries the amount signed with the gateway secret, so an edited amount is refused at checkout) fails the order for
+good (`failure_reason = 'AMOUNT_MISMATCH'`), records a `MISMATCHED_CHARGE` for what was taken, requests a refund
+(`source_type = 'AMOUNT_MISMATCH'`) and emits `PaymentAmountMismatch` (alert). The fee stays `DUE` and no order is
+left open, so the candidate can pay again.
+
+**Status queries** back off (2, 4, 8, 16 min, capped at 30 min and at the expiry time). Not found after expiry →
+`FAILED` (`EXPIRED`). Still undecided or unanswered 2 h after expiry, or after 12 queries → `FAILED` (`NO_ANSWER`) with
+an alert; the late check still catches a success.
+
+**Refunds** run as scheduled jobs on the platform clock (`refund:{id}:{attempt}`): `SendRefund`, then
+`QueryRefundStatus` while the gateway reports it `PENDING`, after 1 m, 5 m, 15 m, 1 h, 2 h, 4 h, 8 h, 12 h ×4, 8 h
+(about 71 h). After that the refund stays `SENT` / `FAILED_RETRYABLE` and an alert is logged for finance.
+
 The lock serialises concurrent callbacks for the same obligation so the outcome is decided by logic, and the unique
 indexes above remain the backstop if that logic is ever wrong.
 
@@ -920,7 +994,7 @@ CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
 
 | Bucket | Key | Writer | Readers (read-only grant) |
 |---|---|---|---|
-| ph-application | `photos/{applicationId}/v{n}.jpg`, `signatures/{applicationId}.png`, `docs/{applicationId}/{type}/v{n}` | application | admitcard (photos, signatures) |
+| ph-application | `incoming/{uploadId}` (browser uploads, presigned), then after verification the service writes `photos/{applicationId}/v{n}.{jpg\|png}`, `signatures/{applicationId}/v{n}.{jpg\|png}`, `docs/{applicationId}/{type}/v{n}` (never presigned for upload, so a verified file cannot change) | application | admitcard (photos, signatures) |
 | ph-cards | `cards/{candidateId}/v{version}.pdf` | admitcard | — (presigned to owner) |
 | ph-scanning | `sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png`, `quarantine/...` | scanning | evaluation reviewers via presigned URL for assigned tasks |
 | ph-allocation | `snapshots/{snapshotId}.json.gz`, `runs/{runId}.jsonl.gz` | allocation | — |
@@ -928,7 +1002,8 @@ CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
 | ph-results | `results/{exam}/rev{n}.jsonl.gz` | results | public-read (result snapshots), notification (selection lists) |
 | ph-notification | `dept/{dept}/rev{n}.json` (signed department bodies) | notification | — |
 
-Credentials per service and these grants are declared in `infra/seaweedfs/s3.json`. Bucket names come from
+Credentials per service and these grants are declared in `infra/seaweedfs/s3.json`. The buckets are created by
+`infra/seaweedfs/create-buckets.sh` (the `objectstore-init` container, idempotent). Bucket names come from
 `S3_BUCKET_*` variables, so a later move to Amazon S3 (where names are global) needs no code change.
 
 ## 14. Projections: what each service copies from events

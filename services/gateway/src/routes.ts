@@ -16,7 +16,18 @@ export interface UpstreamRoute {
  * A route whose upstream URL is not configured answers 503.
  */
 export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
-  return [{ prefix: '/echo', upstream: config.ECHO_URL, access: 'authenticated' }];
+  const candidate: Access = ['CANDIDATE'];
+  return [
+    { prefix: '/echo', upstream: config.ECHO_URL, access: 'authenticated' },
+    // application: the candidate's own application, uploads and documents (invariant 10: candidate from session)
+    { prefix: '/me/application', upstream: config.APPLICATION_URL, access: candidate },
+    { prefix: '/me/uploads', upstream: config.APPLICATION_URL, access: candidate },
+    { prefix: '/me/documents', upstream: config.APPLICATION_URL, access: candidate },
+    // payment: fees and orders; the gateway callback is public and HMAC-verified by the payment service
+    { prefix: '/me/fees', upstream: config.PAYMENT_URL, access: candidate },
+    { prefix: '/me/orders', upstream: config.PAYMENT_URL, access: candidate },
+    { prefix: '/callbacks/payment', upstream: config.PAYMENT_URL, access: 'public' },
+  ];
 }
 
 export function allows(access: Access, role: Role | undefined): boolean {
