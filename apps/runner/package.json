@@ -10,6 +10,7 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@ph/admitcard": "workspace:*",
     "@ph/allocation": "workspace:*",
     "@ph/application": "workspace:*",
     "@ph/catalog": "workspace:*",

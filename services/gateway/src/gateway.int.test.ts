@@ -55,6 +55,7 @@ describe('gateway (needs the Postgres container)', () => {
       PAYMENT_URL: upstreamUrl,
       CATALOG_URL: upstreamUrl,
       ALLOCATION_URL: upstreamUrl,
+      ADMITCARD_URL: upstreamUrl,
       SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
       ...env,
     });
@@ -418,10 +419,18 @@ describe('gateway (needs the Postgres container)', () => {
     expect(await status('/admin/allocation/runs?examId=E', controller)).toBe(200);
     expect(await status('/admin/allocation/runs?examId=E', admin)).toBe(200);
     expect(await status('/admin/allocation/runs?examId=E', candidate)).toBe(403);
+    expect(await status('/admin/admit-cards?examId=E', controller)).toBe(200);
+    expect(await status('/admin/admit-cards?examId=E', admin)).toBe(200);
+    expect(await status('/admin/admit-cards?examId=E', candidate)).toBe(403);
+    expect(await status('/me/admit-card', candidate)).toBe(200);
+    expect(await status('/me/admit-card', controller)).toBe(403);
     expect(seen.map((s) => (s as { url: string }).url)).toEqual([
       '/admin/catalog/centres',
       '/admin/allocation/runs?examId=E',
       '/admin/allocation/runs?examId=E',
+      '/admin/admit-cards?examId=E',
+      '/admin/admit-cards?examId=E',
+      '/me/admit-card',
     ]);
   });
 

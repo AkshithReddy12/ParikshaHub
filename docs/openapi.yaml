@@ -277,7 +277,16 @@ paths:
                   url: { type: string, format: uri }
                   version: { type: integer }
                   expiresAt: { type: string, format: date-time }
-        '409': { description: 'Card not ready', content: { application/json: { schema: { $ref: '#/components/schemas/CardStatus' } } } }
+        '409':
+          description: Card not ready (CARD_NOT_READY); `status` says where it is
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Error' }
+                  - type: object
+                    properties:
+                      status: { type: string }
   /invigilator/scan:
     post:
       tags: [Admit card]
@@ -858,7 +867,39 @@ paths:
               properties:
                 examId: { type: string }
       responses:
-        '202': { description: 'Bulk jobs queued (re-calling only fills gaps)' }
+        '202':
+          description: >-
+            Release recorded; the gap checker queues a card job for every seated candidate without a current card,
+            straight away and again every minute (so candidates seated later are carded too). Re-calling keeps the
+            first release time and only fills gaps.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  examId: { type: string }
+                  releasedAt: { type: string, format: date-time }
+        '403': { description: 'Not the controller' }
+    get:
+      tags: [Admin]
+      summary: Release progress (controller or board administrator)
+      parameters:
+        - { name: examId, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Seated candidates and cards by status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  examId: { type: string }
+                  releasedAt: { type: [string, 'null'], format: date-time }
+                  seated: { type: integer }
+                  cards:
+                    type: object
+                    additionalProperties: { type: integer }
+                    examples: [{ QUEUED: 120, GENERATING: 4, READY: 899876 }]
   /admin/answer-keys:
     post:
       tags: [Admin]
@@ -1355,7 +1396,7 @@ components:
       properties:
         status: { type: string, enum: [NOT_ALLOCATED, PENDING, QUEUED, GENERATING, READY, FAILED, SUPERSEDED, WITHDRAWN] }
         version: { type: integer }
-        queuePosition: { type: [integer, 'null'], description: Approximate number of jobs ahead }
+        queuePosition: { type: [integer, 'null'], description: Approximate number of jobs ahead (null until the queue-position read model, Scenario 6) }
         priority: { type: string, enum: [PRIORITY, BULK] }
         centre: { type: string }
         shift: { type: string }

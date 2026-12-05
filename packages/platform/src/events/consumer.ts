@@ -204,7 +204,12 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
       } catch (err) {
         // Could not even re-route (broker trouble): put it back; the delivery limit stops endless loops.
         logger?.error({ err }, 'could not settle message; requeueing');
-        channel.nack(msg, false, true);
+        try {
+          channel.nack(msg, false, true);
+        } catch (closed) {
+          // The channel is gone (connection lost or closed): the broker requeues every unacked message itself.
+          logger?.warn({ err: closed }, 'channel closed; the broker requeues the message');
+        }
       }
     });
     inFlight.add(work);

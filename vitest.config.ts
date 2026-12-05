@@ -1,4 +1,17 @@
 import { defineConfig } from 'vitest/config';
+import { BaseSequencer, type TestSpecification } from 'vitest/node';
+
+/** e2e scenarios build on each other (candidates pay, then get seats, then cards): run them one by one, by name. */
+class E2eByName extends BaseSequencer {
+  override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
+    const sorted = await super.sort(files);
+    const e2e = (f: TestSpecification) => f.project.name === 'e2e';
+    return [
+      ...sorted.filter((f) => !e2e(f)),
+      ...sorted.filter(e2e).sort((a, b) => a.moduleId.localeCompare(b.moduleId)),
+    ];
+  }
+}
 
 const sources = ['{packages,services,simulators}/*/src/**', 'tests/**'];
 
@@ -9,6 +22,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     clearMocks: true,
+    sequence: { sequencer: E2eByName },
     projects: [
       {
         extends: true,
@@ -35,6 +49,7 @@ export default defineConfig({
           name: 'e2e',
           include: ['tests/e2e/**/*.e2e.test.ts'],
           testTimeout: 30_000,
+          fileParallelism: false,
         },
       },
     ],

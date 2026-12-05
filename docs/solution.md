@@ -396,7 +396,9 @@ _TODO — updated as each scenario lands._
 |---|---|---|---|---|
 | 1 | Payment timeout, then two success callbacks an hour apart: one charge, PAID once | done | `services/payment/src/payment.int.test.ts` (platform clock, 40 concurrent callbacks), `tests/e2e/scenario1-payment.e2e.test.ts` (whole stack) | — |
 | 2 | Base allocation run: capacity, accessibility first, same result twice, resumable; exceptions resolved | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks, resolution order), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly, resolution run, runs that fail or are discarded), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
-| 3–18 | | not started | | |
+| 3 | | not started | | |
+| 4 | Card worker killed halfway: no card missing, none generated twice | done | `services/admitcard/src/admitcard.int.test.ts` (worker killed at the 15th of 30 cards, duplicate job, lost job resent by the gap checker, own card only, bad photo), `services/admitcard/src/render.test.ts` (deterministic PDF, QR token), `tests/e2e/scenario4-cards.e2e.test.ts` (whole stack) | — |
+| 5–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
@@ -407,6 +409,10 @@ _TODO — updated as each scenario lands._
   catalog does not yet refuse it up front (it does not know claimed seats).
 - The run holds the whole snapshot in memory: 463 MB peak for 9 lakh candidates locally (heap capped at 512 MB in the
   768 MB workers budget). Not yet measured on the demo instance.
+- Admit cards: sized from a 30-card sample, not a 9 lakh run (operations.md §3). The PDF uses the standard Helvetica
+  font, so only printable ASCII appears; any other character prints as `?` (a Unicode font is a later step). No
+  reissue on a photo change or reallocation yet (Scenario 5), no queue position (Scenario 6), no public QR check or
+  invigilator scan. A card whose photo is unreadable ends `FAILED` and waits for a new photo.
 
 ## 10. Use of AI
 

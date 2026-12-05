@@ -61,6 +61,13 @@ hour later. `tests/e2e/scenario1-payment.e2e.test.ts` runs exactly this.
 "resolveExceptions":true}` then seats the unplaced candidates in the nearest free seats (approve it too).
 docs/operations.md §2 has the 9 lakh load run. `tests/e2e/scenario2-allocation.e2e.test.ts` runs this through the stack.
 
+**Admit cards (Scenario 4).** As `demo.controller`, `POST /api/v1/admin/admit-cards/release` with
+`{"examId":"EXAM-2026"}`; `card-worker` draws one PDF per seated candidate into `cards/{candidateId}/v{n}.pdf`, and
+`GET /api/v1/admin/admit-cards?examId=EXAM-2026` shows progress. A candidate reads `GET /api/v1/me/admit-card` and gets
+a 5-minute download link from `POST /api/v1/me/admit-card/download`. `docker compose kill card-worker` mid-release, then
+`docker compose up -d card-worker`: every card still ends `READY` exactly once. docs/operations.md §3 has the 30-card
+sample and what it means for 9 lakh. `tests/e2e/scenario4-cards.e2e.test.ts` runs this through the stack.
+
 ### Developing
 
 Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; `npm i -g pnpm` or `corepack enable`).

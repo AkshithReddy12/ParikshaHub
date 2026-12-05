@@ -168,8 +168,59 @@ scale` (about 71 s). On the stack, load 9 lakh candidates with
 
 ## 3. Admit-card release
 
-_TODO (after Scenario 4/5/6 are built): worker count, measured cards per minute, priority queue behaviour, S3 request
-cost, read-model capacity for status checks._
+1. The controller releases: `POST /api/v1/admin/admit-cards/release {"examId":"EXAM-2026"}` (202, idempotent; a second
+   call keeps the first release time). Board administrators get 403.
+2. The gap checker in `admitcard` queues one `GenerateCard` job on `cards.bulk` for every seated candidate without a
+   current card, in batches of 5,000 (one transaction each: `admit_card` QUEUED, `card_job`, outbox). It runs right
+   after the release and then every `CARD_RECONCILE_INTERVAL_MS` (1 min), so a candidate seated after the release (a
+   resolution run) is carded too.
+3. Watch progress: `GET /api/v1/admin/admit-cards?examId=EXAM-2026` gives `seated` and the cards by status. Done when
+   `cards.READY` equals `seated`.
+4. Candidates see `GET /api/v1/me/admit-card` and download with `POST /api/v1/me/admit-card/download`, a presigned
+   link to their own PDF that lives 5 minutes. The candidate always comes from the session (no id in the request).
+
+**A card worker killed halfway (Scenario 4).** Nothing to do by hand. The worker acks a job only after the PDF is at
+`cards/{candidateId}/v{n}.pdf` and the `READY` row (with the PDF's sha256 and the `AdmitCardReady` event) has
+committed. A killed worker's unacked jobs go back to the queue; the next worker overwrites the same key with the same
+bytes (the PDF is deterministic) and commits `READY` once. A job for a card already `READY` is acked and skipped, so a
+duplicate never writes a second object or a second event. If a job is lost (say, a queue purged), the gap checker sees
+a card still `QUEUED` or `GENERATING` for `CARD_STALE_AFTER_MS` (10 min) while both card queues are empty, and resends
+it. Try it: `docker compose kill card-worker` during a release, then `docker compose up -d card-worker`; the progress
+count still ends at `READY = seated` with no `FAILED`.
+
+A card that cannot be drawn (photo missing or unreadable) ends `FAILED` with the reason in `admit_card.error`, and is
+not retried; it waits for a new photo (Scenario 5).
+
+**Sizing from a 30-card sample (not a 9 lakh run).** The integration test `services/admitcard/src/admitcard.int.test.ts`
+generates 30 cards against real Postgres, RabbitMQ and SeaweedFS with one worker (prefetch 4), kills that worker at
+the 15th card and lets a second finish. It prints its measurements:
+
+| Measured (laptop, Windows, Docker Desktop) | Value |
+|---|---|
+| 30 cards, including the kill and the hand-over | 4.9 to 5.1 s, about 6 cards/s |
+| Drawing one card alone (pdf-lib, QR as vectors), no I/O | 34 ms of CPU |
+| PDF size with the test's photo (240 x 300 PNG of noise, 200 KB) | 259 KiB |
+| Heap growth over the 30 cards | 23 to 35 MiB, released after (no per-card state is kept) |
+| Peak RSS of the whole test process | 162 to 166 MiB |
+
+What that means for 9 lakh cards (an estimate from the sample, not measured):
+
+- **Time.** At the sample's 6 cards/s, one worker needs about 42 hours. CPU is not the limit (34 ms a card is 29
+  cards/s on one core); the rest is the round trips per card (claim, read photo and signature, write the PDF, commit).
+  Throughput grows with workers until Postgres or the object store saturates: 4 workers bring it to about 10.5 hours,
+  8 to about 5 hours. On the single demo instance (one `card-worker` in the 768 MB workers container) a full 9 lakh
+  release would take most of two days; raise `CARD_BULK_PREFETCH` (up to 32) and run more `card-worker` containers
+  for a real release. Candidates can still download cards as they become ready.
+- **Memory.** Flat per worker: each in-flight card holds its photo, signature and PDF (well under 1 MB), so prefetch 4
+  needs a few MB above the process's baseline. The worker fits the 768 MB workers budget at any card count.
+- **Storage.** 9 lakh x 259 KiB is about 220 GiB with the test's noise photos. Real photos are JPEGs of 20 to 50 KB
+  that pdf-lib embeds unchanged, so a real card is roughly photo + signature + 15 KB of text and QR, about 60 to 90
+  GiB for 9 lakh. The demo's SeaweedFS volume is sized for samples, not for a full release.
+- **Queue.** The release queues the jobs in batches of 5,000 through the outbox, so the relay and the workers
+  overlap. A full release leaves up to 9 lakh small messages (a few hundred bytes each) waiting in `cards.bulk`; quorum
+  queues keep them on disk. Not tried at that depth.
+
+Priority reissues (Scenario 5) and the queue position (Scenario 6) come later; `queuePosition` is `null` until then.
 
 ## 4. Result day
 

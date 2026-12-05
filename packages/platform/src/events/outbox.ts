@@ -42,12 +42,25 @@ export class Outbox {
    * Adds many events for `ph.events` with multi-row inserts (for bulk fan-out such as one `AllocationChanged` per
    * candidate). Same guarantees as `add`: they commit with `tx` or not at all, and publish in the order given.
    */
-  async addMany<P>(tx: Tx, events: readonly NewEvent<P>[]): Promise<number> {
+  addMany<P>(tx: Tx, events: readonly NewEvent<P>[]): Promise<number> {
+    return this.#insertMany(tx, events, null);
+  }
+
+  /** Adds many jobs for the work queue `queue` (bulk fan-out such as one card job per candidate), like `addMany`. */
+  addJobs<P>(tx: Tx, queue: string, jobs: readonly NewEvent<P>[]): Promise<number> {
+    return this.#insertMany(tx, jobs, queue);
+  }
+
+  async #insertMany<P>(
+    tx: Tx,
+    events: readonly NewEvent<P>[],
+    jobQueue: string | null,
+  ): Promise<number> {
     for (let i = 0; i < events.length; i += ADD_MANY_ROWS) {
       const rows = events
         .slice(i, i + ADD_MANY_ROWS)
         .map((event) =>
-          toRow(createEnvelope(event, this.options.producer, this.options.clock), null),
+          toRow(createEnvelope(event, this.options.producer, this.options.clock), jobQueue),
         );
       await tx.insert(outbox).values(rows);
     }

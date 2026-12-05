@@ -33,6 +33,7 @@ export const gatewayEnvSchema = baseEnvSchema
       PAYMENT_URL: url.optional(),
       CATALOG_URL: url.optional(),
       ALLOCATION_URL: url.optional(),
+      ADMITCARD_URL: url.optional(),
       /** Simulator control APIs, for PUT /test/faults/{simulator}. */
       SIMULATOR_URL_PAYMENT: url.optional(),
       SIMULATOR_URL_SMS: url.optional(),
