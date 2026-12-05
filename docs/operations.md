@@ -188,8 +188,16 @@ a card still `QUEUED` or `GENERATING` for `CARD_STALE_AFTER_MS` (10 min) while b
 it. Try it: `docker compose kill card-worker` during a release, then `docker compose up -d card-worker`; the progress
 count still ends at `READY = seated` with no `FAILED`.
 
-A card that cannot be drawn (photo missing or unreadable) ends `FAILED` with the reason in `admit_card.error`, and is
-not retried; it waits for a new photo (Scenario 5).
+Inputs that may still arrive are retried: a projection that lags (candidate or venue not known yet), a photo or
+signature not readable yet, or any object-store error goes back through the retry ladder (5 s, 30 s, 5 min). A card
+whose photo is still missing on the last delivery, or cannot be decoded at all, ends `FAILED` with the reason in
+`admit_card.error` and its job closed `FAILED`; `GET /api/v1/admin/admit-cards` reports `failed`. It waits for a new
+photo (Scenario 5). A job dead-lettered for any other error leaves the card `GENERATING`, and the gap checker resends
+it after `CARD_STALE_AFTER_MS`.
+
+A card printed for a seat that has since changed or been withdrawn, or from an older application (a correction) or
+photo, is never handed out: `GET /me/admit-card` shows it as `SUPERSEDED` (or `WITHDRAWN`) and the download answers
+409. Issuing the replacement card is the reissue flow (Scenario 5).
 
 **Sizing from a 30-card sample (not a 9 lakh run).** The integration test `services/admitcard/src/admitcard.int.test.ts`
 generates 30 cards against real Postgres, RabbitMQ and SeaweedFS with one worker (prefetch 4), kills that worker at
@@ -197,18 +205,20 @@ the 15th card and lets a second finish. It prints its measurements:
 
 | Measured (laptop, Windows, Docker Desktop) | Value |
 |---|---|
-| 30 cards, including the kill and the hand-over | 4.9 to 5.1 s, about 6 cards/s |
+| 30 cards, including the kill and the hand-over (6 runs) | 2.3 to 5.1 s, 6 to 13 cards/s (slower while the laptop was also building the stack) |
 | Drawing one card alone (pdf-lib, QR as vectors), no I/O | 34 ms of CPU |
 | PDF size with the test's photo (240 x 300 PNG of noise, 200 KB) | 259 KiB |
-| Heap growth over the 30 cards | 23 to 35 MiB, released after (no per-card state is kept) |
-| Peak RSS of the whole test process | 162 to 166 MiB |
+| Heap growth over the 30 cards | at most 35 MiB, released after (no per-card state is kept) |
+| Peak RSS of the whole test process | 162 to 191 MiB |
 
 What that means for 9 lakh cards (an estimate from the sample, not measured):
 
-- **Time.** At the sample's 6 cards/s, one worker needs about 42 hours. CPU is not the limit (34 ms a card is 29
-  cards/s on one core); the rest is the round trips per card (claim, read photo and signature, write the PDF, commit).
-  Throughput grows with workers until Postgres or the object store saturates: 4 workers bring it to about 10.5 hours,
-  8 to about 5 hours. On the single demo instance (one `card-worker` in the 768 MB workers container) a full 9 lakh
+- **Time.** At the sample's slowest rate (6 cards/s), one worker needs about 42 hours; at its fastest (13 cards/s)
+  about 19 hours. CPU is not the limit (34 ms a card is 29 cards/s on one core); the rest is the round trips per card
+  (claim, read photo and signature, write the PDF, commit). At the slow rate, 4 workers would take about 10.5 hours and
+  8 about 5 hours, but only if throughput grows linearly, which is an assumption, not a measurement. The likely
+  ceilings are the object store's PUT rate (SeaweedFS on the same disk), the Postgres connection pool (each worker
+  holds up to its prefetch plus one connection) and the broker's delivery rate at the chosen prefetch. On the single demo instance (one `card-worker` in the 768 MB workers container) a full 9 lakh
   release would take most of two days; raise `CARD_BULK_PREFETCH` (up to 32) and run more `card-worker` containers
   for a real release. Candidates can still download cards as they become ready.
 - **Memory.** Flat per worker: each in-flight card holds its photo, signature and PDF (well under 1 MB), so prefetch 4

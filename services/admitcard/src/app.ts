@@ -14,7 +14,7 @@ import type { Express, Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { AdmitCardDatabase } from './cards.js';
-import { admitCard, cardJob, cardRelease, cardSeat, cardVenue } from './schema.js';
+import { admitCard, cardCandidate, cardJob, cardRelease, cardSeat, cardVenue } from './schema.js';
 import type { CardStore } from './storage.js';
 
 export interface AdmitCardDeps {
@@ -57,6 +57,29 @@ export function buildAdmitCard(deps: AdmitCardDeps): Express {
         .orderBy(desc(admitCard.version))
         .limit(1)
     )[0];
+
+  /**
+   * What the candidate is shown for a card (invariant 8, FR-CARD-001A, FR-CARD-007). A card printed for a seat that has
+   * since changed or been withdrawn, or from an older application or photo, is out of date: shown as SUPERSEDED (or
+   * WITHDRAWN when the seat is gone) and never downloaded. Its replacement is issued by the reissue flow (Scenario 5).
+   */
+  const shownStatus = async (card: typeof admitCard.$inferSelect) => {
+    const [seat] = await db
+      .select()
+      .from(cardSeat)
+      .where(eq(cardSeat.candidateId, card.candidateId));
+    if (!seat?.active) return 'WITHDRAWN';
+    const [subject] = await db
+      .select({ version: cardCandidate.version, photoVersion: cardCandidate.photoVersion })
+      .from(cardCandidate)
+      .where(eq(cardCandidate.candidateId, card.candidateId));
+    const current =
+      seat.allocationVersion === card.allocationVersion &&
+      seat.centreShiftId === card.centreShiftId &&
+      subject?.version === card.candidateVersion &&
+      subject.photoVersion === card.photoVersion;
+    return current ? card.status : 'SUPERSEDED';
+  };
 
   return createHttpApp(
     { logger: deps.logger, ...(deps.health ? { health: deps.health } : {}) },
@@ -106,11 +129,14 @@ export function buildAdmitCard(deps: AdmitCardDeps): Express {
           .where(eq(admitCard.examId, examId))
           .groupBy(admitCard.status);
         const [release] = await db.select().from(cardRelease).where(eq(cardRelease.examId, examId));
+        const cards = Object.fromEntries(byStatus.map((r) => [r.status, r.n]));
         res.json({
           examId,
           releasedAt: release?.releasedAt.toISOString() ?? null,
           seated: seated?.n ?? 0,
-          cards: Object.fromEntries(byStatus.map((r) => [r.status, r.n])),
+          // Cards that could not be drawn (bad photo): seated candidates with no card until a new photo arrives.
+          failed: cards.FAILED ?? 0,
+          cards,
         });
       });
 
@@ -134,7 +160,7 @@ export function buildAdmitCard(deps: AdmitCardDeps): Express {
           .from(cardJob)
           .where(and(eq(cardJob.candidateId, candidateId), eq(cardJob.cardVersion, card.version)));
         res.json({
-          status: card.status,
+          status: await shownStatus(card),
           version: card.version,
           // The queue position read model comes with Scenario 6.
           queuePosition: null,
@@ -146,10 +172,11 @@ export function buildAdmitCard(deps: AdmitCardDeps): Express {
 
       app.post('/me/admit-card/download', candidate, async (req, res) => {
         const card = await currentCard(candidateOf(req));
-        if (!card || card.status !== 'READY' || !card.objectKey) {
+        const status = card ? await shownStatus(card) : 'PENDING';
+        if (!card || status !== 'READY' || !card.objectKey) {
           res.status(409).json({
             error: { code: 'CARD_NOT_READY', message: 'Your admit card is not ready yet' },
-            status: card?.status ?? 'PENDING',
+            status,
           });
           return;
         }

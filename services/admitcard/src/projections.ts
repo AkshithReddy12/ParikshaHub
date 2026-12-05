@@ -1,5 +1,5 @@
 import { NonRetryableError, type Handler } from '@ph/platform/events';
-import { sql } from 'drizzle-orm';
+import { and, eq, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { cardCandidate, cardSeat, cardVenue } from './schema.js';
 
@@ -9,6 +9,8 @@ import { cardCandidate, cardSeat, cardVenue } from './schema.js';
  */
 export const PROJECTED_EVENTS = [
   'application.ApplicationSubmitted.v1',
+  'application.ApplicationCorrected.v1',
+  'application.CandidatePhotoChanged.v1',
   'allocation.AllocationChanged.v1',
   'catalog.CentreShiftConfigured.v1',
 ];
@@ -29,6 +31,12 @@ const applicationSubmitted = z.object({
   photoKey: z.string().min(1),
   photoVersion: z.number().int().positive(),
   signatureKey: z.string().min(1),
+});
+
+const candidatePhotoChanged = z.object({
+  candidateId: z.uuid(),
+  photoKey: z.string().min(1),
+  photoVersion: z.number().int().positive(),
 });
 
 const allocationChanged = z.object({
@@ -64,30 +72,66 @@ function parse<T extends z.ZodType>(schema: T, type: string, payload: unknown): 
 /** The admitcard projection handler for `admitcard.events`. Each event carries full state; newer versions win. */
 export const project: Handler = async (envelope, { tx }) => {
   switch (envelope.type) {
-    case 'ApplicationSubmitted': {
+    // Both carry the application's full state; the aggregate version orders them (a correction may arrive first).
+    case 'ApplicationSubmitted':
+    case 'ApplicationCorrected': {
       const a = parse(applicationSubmitted, envelope.type, envelope.payload);
+      const values = {
+        candidateId: a.candidateId,
+        applicationId: a.applicationId,
+        examId: a.examId,
+        rollNo: a.rollNo,
+        printable: {
+          fullName: a.fullName,
+          dob: a.dob,
+          gender: a.gender,
+          guardianName: a.guardianName,
+          photoIdType: a.photoIdType,
+          photoIdLast4: a.photoIdLast4,
+        },
+        needsGroundFloor: a.needsGroundFloor || a.needsScribe,
+        needsScribe: a.needsScribe,
+        photoKey: a.photoKey,
+        photoVersion: a.photoVersion,
+        signatureKey: a.signatureKey,
+        version: envelope.aggregate.version,
+      };
       await tx
         .insert(cardCandidate)
-        .values({
-          candidateId: a.candidateId,
-          applicationId: a.applicationId,
-          examId: a.examId,
-          rollNo: a.rollNo,
-          printable: {
-            fullName: a.fullName,
-            dob: a.dob,
-            gender: a.gender,
-            guardianName: a.guardianName,
-            photoIdType: a.photoIdType,
-            photoIdLast4: a.photoIdLast4,
+        .values(values)
+        .onConflictDoUpdate({
+          target: cardCandidate.candidateId,
+          // A newer photo from CandidatePhotoChanged is kept if the correction carries an older one.
+          set: {
+            ...values,
+            photoKey: sql`CASE WHEN ${cardCandidate.photoVersion} > excluded.photo_version
+                               THEN ${cardCandidate.photoKey} ELSE excluded.photo_key END`,
+            photoVersion: sql`greatest(${cardCandidate.photoVersion}, excluded.photo_version)`,
           },
-          needsGroundFloor: a.needsGroundFloor || a.needsScribe,
-          needsScribe: a.needsScribe,
-          photoKey: a.photoKey,
-          photoVersion: a.photoVersion,
-          signatureKey: a.signatureKey,
-        })
-        .onConflictDoNothing();
+          setWhere: sql`${cardCandidate.version} < ${values.version}`,
+        });
+      return;
+    }
+    case 'CandidatePhotoChanged': {
+      const p = parse(candidatePhotoChanged, envelope.type, envelope.payload);
+      const updated = await tx
+        .update(cardCandidate)
+        .set({ photoKey: p.photoKey, photoVersion: p.photoVersion })
+        .where(
+          and(
+            eq(cardCandidate.candidateId, p.candidateId),
+            lt(cardCandidate.photoVersion, p.photoVersion),
+          ),
+        )
+        .returning({ candidateId: cardCandidate.candidateId });
+      if (updated.length === 0) {
+        const [known] = await tx
+          .select({ candidateId: cardCandidate.candidateId })
+          .from(cardCandidate)
+          .where(eq(cardCandidate.candidateId, p.candidateId));
+        // Before the application itself: retry until ApplicationSubmitted has been projected.
+        if (!known) throw new Error(`photo change for unknown candidate ${p.candidateId}`);
+      }
       return;
     }
     case 'AllocationChanged': {

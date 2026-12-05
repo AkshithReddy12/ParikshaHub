@@ -412,7 +412,8 @@ _TODO — updated as each scenario lands._
 - Admit cards: sized from a 30-card sample, not a 9 lakh run (operations.md §3). The PDF uses the standard Helvetica
   font, so only printable ASCII appears; any other character prints as `?` (a Unicode font is a later step). No
   reissue on a photo change or reallocation yet (Scenario 5), no queue position (Scenario 6), no public QR check or
-  invigilator scan. A card whose photo is unreadable ends `FAILED` and waits for a new photo.
+  invigilator scan: an out-of-date card is withheld (shown `SUPERSEDED`) but not yet replaced. A card whose photo is
+  unreadable ends `FAILED` and waits for a new photo.
 
 ## 10. Use of AI
 

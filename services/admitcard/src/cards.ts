@@ -100,9 +100,11 @@ export async function releaseCards(
         allocation_version: number;
         centre_shift_id: string;
         photo_version: number;
+        candidate_version: number;
         version: number;
       }>(
         `SELECT c.candidate_id, s.allocation_version, s.centre_shift_id, c.photo_version,
+                c.version AS candidate_version,
                 coalesce((SELECT max(a.version) FROM admit_card a WHERE a.candidate_id = c.candidate_id), 0) + 1
                   AS version
            FROM card_candidate c
@@ -120,11 +122,11 @@ export async function releaseCards(
       const versions = rows.map((r) => r.version);
       await client.query(
         `INSERT INTO admit_card (candidate_id, version, exam_id, status, allocation_version, centre_shift_id,
-                                 photo_version, qr_token_hash, queued_at)
+                                 photo_version, candidate_version, qr_token_hash, queued_at)
          SELECT u.candidate_id, u.version, $1, 'QUEUED', u.allocation_version, u.centre_shift_id,
-                u.photo_version, u.qr, $2
-           FROM unnest($3::uuid[], $4::int[], $5::int[], $6::text[], $7::int[], $8::bytea[])
-             AS u(candidate_id, version, allocation_version, centre_shift_id, photo_version, qr)`,
+                u.photo_version, u.candidate_version, u.qr, $2
+           FROM unnest($3::uuid[], $4::int[], $5::int[], $6::text[], $7::int[], $8::int[], $9::bytea[])
+             AS u(candidate_id, version, allocation_version, centre_shift_id, photo_version, candidate_version, qr)`,
         [
           examId,
           deps.clock.now(),
@@ -133,6 +135,7 @@ export async function releaseCards(
           rows.map((r) => r.allocation_version),
           rows.map((r) => r.centre_shift_id),
           rows.map((r) => r.photo_version),
+          rows.map((r) => r.candidate_version),
           rows.map((r) => qrTokenHash(qrToken(deps.qrSecret, r.candidate_id, r.version))),
         ],
       );
@@ -228,18 +231,28 @@ const jobBody = z.object({ candidateId: z.uuid(), cardVersion: z.number().int().
 
 /** The card-worker's handler for `cards.priority` and `cards.bulk`. */
 export function cardJobs(deps: WorkerDeps): Handler {
-  return async (envelope, { tx }) => {
+  return async (envelope, { tx, attempt }) => {
     if (envelope.type !== 'GenerateCard') {
       throw new NonRetryableError(`card-worker does not handle ${envelope.type}`);
     }
     const parsed = jobBody.safeParse(envelope.payload);
     if (!parsed.success) throw new NonRetryableError(`bad GenerateCard: ${parsed.error.message}`);
-    await generateCard(deps, parsed.data.candidateId, parsed.data.cardVersion, tx);
+    await generateCard(deps, parsed.data.candidateId, parsed.data.cardVersion, tx, {
+      lastAttempt: attempt > CARD_RETRY_MS.length,
+    });
   };
 }
 
+/** The card queues' retry ladder (events.md §3): 5 s, 30 s, 5 min, then the DLQ. */
+export const CARD_RETRY_MS = [5_000, 30_000, 300_000];
+
+/** Inputs that may still arrive (a projection lagging, an upload not yet visible): retried, FAILED only at the end. */
+export class CardInputsPendingError extends Error {}
+
 interface CardRow {
   exam_id: string;
+  candidate_version: number;
+  photo_version: number;
   centre_shift_id: string;
   application_id: string;
   roll_no: string;
@@ -264,8 +277,17 @@ export async function generateCard(
   candidateId: string,
   version: number,
   tx: Tx,
+  options: { readonly lastAttempt?: boolean } = {},
 ): Promise<void> {
   const { pool } = deps.database;
+  // Missing inputs: throw so the retry ladder tries again; on the last delivery give up with FAILED (job closed).
+  const pending = (reason: string) => {
+    if (options.lastAttempt) return fail(deps, candidateId, version, reason);
+    throw new CardInputsPendingError(reason);
+  };
+  // The claim (and fail()) commit on their own, outside the job's transaction, on purpose: GENERATING must be visible
+  // while the PDF is drawn. A crash after the claim leaves GENERATING, which the redelivery (or the gap checker) takes.
+  // S3 errors other than a missing object throw from the store and are retried the same way.
   const started = performance.now();
   const claimed = await pool.query<{ centre_shift_id: string }>(
     `UPDATE admit_card SET status = 'GENERATING', attempts = attempts + 1, started_at = $3
@@ -278,7 +300,7 @@ export async function generateCard(
     return;
   }
   const { rows } = await pool.query<CardRow>(
-    `SELECT a.exam_id, a.centre_shift_id, c.application_id, c.roll_no, c.printable, c.needs_ground_floor,
+    `SELECT a.exam_id, a.centre_shift_id, c.version AS candidate_version, c.photo_version, c.application_id, c.roll_no, c.printable, c.needs_ground_floor,
             c.needs_scribe, c.photo_key, c.signature_key, v.centre_code, v.shift_id, v.venue
        FROM admit_card a
        JOIN card_candidate c ON c.candidate_id = a.candidate_id
@@ -287,13 +309,13 @@ export async function generateCard(
     [candidateId, version],
   );
   const card = rows[0];
-  if (!card) return fail(deps, candidateId, version, 'the candidate or venue is not known');
+  if (!card) return pending('the candidate or venue is not known yet');
   const [photo, signature] = await Promise.all([
     deps.store.readUpload(card.photo_key),
     deps.store.readUpload(card.signature_key),
   ]);
   if (!photo || !signature) {
-    return fail(deps, candidateId, version, 'the photo or signature object is missing');
+    return pending('the photo or signature object is missing');
   }
   const token = qrToken(deps.qrSecret, candidateId, version);
   let pdf: Buffer;
@@ -327,7 +349,8 @@ export async function generateCard(
   const sha256 = createSha256(pdf);
   const ready = await tx.execute<{ candidate_id: string }>(sql`
     UPDATE admit_card SET status = 'READY', object_key = ${objectKey}, sha256 = ${sha256},
-                          generated_at = ${deps.clock.now()}, error = NULL
+                          generated_at = ${deps.clock.now()}, error = NULL,
+                          candidate_version = ${card.candidate_version}, photo_version = ${card.photo_version}
      WHERE candidate_id = ${candidateId} AND version = ${version} AND status = 'GENERATING'
     RETURNING candidate_id`);
   if (ready.rows.length === 0) return; // finished by a duplicate delivery meanwhile
@@ -361,7 +384,7 @@ export async function generateCard(
   );
 }
 
-/** A card whose inputs cannot make a card: FAILED with the reason, and the job is done (retrying will not help). */
+/** A card whose inputs cannot make a card: FAILED with the reason, and its job closed FAILED (retrying will not help). */
 async function fail(
   deps: WorkerDeps,
   candidateId: string,
@@ -370,9 +393,13 @@ async function fail(
 ): Promise<void> {
   deps.logger.warn({ candidateId, version, error }, 'card failed');
   await deps.database.pool.query(
-    `UPDATE admit_card SET status = 'FAILED', error = $3
-      WHERE candidate_id = $1 AND version = $2 AND status = 'GENERATING'`,
-    [candidateId, version, error],
+    `WITH failed AS (
+       UPDATE admit_card SET status = 'FAILED', error = $3
+        WHERE candidate_id = $1 AND version = $2 AND status = 'GENERATING'
+       RETURNING candidate_id, version)
+     UPDATE card_job j SET status = 'FAILED', done_at = $4
+       FROM failed f WHERE j.candidate_id = f.candidate_id AND j.card_version = f.version`,
+    [candidateId, version, error, deps.clock.now()],
   );
 }
 

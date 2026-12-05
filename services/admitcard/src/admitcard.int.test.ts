@@ -29,6 +29,7 @@ import type { Express } from 'express';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildAdmitCard } from './app.js';
 import {
+  CardInputsPendingError,
   cardJobs,
   generateCard,
   reconcileCards,
@@ -39,7 +40,7 @@ import {
 import { samplePng } from './png.js';
 import { project } from './projections.js';
 import { cardObjectKey, qrToken, qrTokenHash } from './render.js';
-import { admitCard, cardJob, tables } from './schema.js';
+import { admitCard, cardCandidate, cardJob, tables } from './schema.js';
 import { S3CardStore, type CardStore } from './storage.js';
 
 /**
@@ -117,9 +118,9 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     brokers.push(b);
     return b;
   };
-  const deliver = (type: string, payload: object, id = randomUUID()) =>
+  const deliver = (type: string, payload: object, version = 1) =>
     database.db.transaction((tx) =>
-      project({ type, payload, aggregate: { type: 'X', id, version: 1 } } as Envelope, {
+      project({ type, payload, aggregate: { type: 'X', id: randomUUID(), version } } as Envelope, {
         tx,
         attempt: 1,
         gap: false,
@@ -144,54 +145,80 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     Number((await database.pool.query<{ n: string }>(query)).rows[0]!.n);
   const cards = () => database.db.select().from(admitCard);
 
-  /** One candidate as allocation and application describe them, with a photo and signature in the upload bucket. */
-  async function seatCandidate(i: number, photo = true) {
-    const candidateId = randomUUID();
-    const photoKey = `photos/${candidateId}/1.png`;
-    const signatureKey = `signatures/${candidateId}/1.png`;
-    if (photo) {
-      for (const [key, body] of [
-        [photoKey, samplePng(240, 300, i)],
-        [signatureKey, samplePng(240, 80, i + 1000)],
-      ] as const) {
-        await uploads.send(
-          new PutObjectCommand({
-            Bucket: 'ph-application',
-            Key: key,
-            Body: body,
-            ContentType: 'image/png',
-          }),
-        );
-      }
+  const uploadImages = async (candidateId: string, i: number) => {
+    for (const [key, body] of [
+      [`photos/${candidateId}/1.png`, samplePng(240, 300, i)],
+      [`signatures/${candidateId}/1.png`, samplePng(240, 80, i + 1000)],
+    ] as const) {
+      await uploads.send(
+        new PutObjectCommand({
+          Bucket: 'ph-application',
+          Key: key,
+          Body: body,
+          ContentType: 'image/png',
+        }),
+      );
     }
-    await deliver('ApplicationSubmitted', {
-      applicationId: randomUUID(),
+  };
+  /** The full-state application payload (ApplicationSubmitted and ApplicationCorrected). */
+  const application = (candidateId: string, i: number, fullName = `Candidate ${i} Kumar`) => ({
+    applicationId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+    candidateId,
+    examId: EXAM,
+    rollNo: `R${String(i).padStart(9, '0')}`,
+    submittedAt: '2026-12-10T10:00:00.000Z',
+    fullName,
+    dob: '2001-04-09',
+    gender: 'FEMALE',
+    guardianName: 'Suresh Kumar',
+    photoIdType: 'AADHAAR',
+    photoIdLast4: '4321',
+    needsGroundFloor: i % 10 === 0,
+    needsScribe: i % 30 === 0,
+    photoKey: `photos/${candidateId}/1.png`,
+    photoVersion: 1,
+    signatureKey: `signatures/${candidateId}/1.png`,
+  });
+  const seat = (candidateId: string, allocationVersion: number, centreShiftId: string | null) =>
+    deliver('AllocationChanged', {
       candidateId,
       examId: EXAM,
-      rollNo: `R${String(i).padStart(9, '0')}`,
-      submittedAt: '2026-12-10T10:00:00.000Z',
-      fullName: `Candidate ${i} Kumar`,
-      dob: '2001-04-09',
-      gender: 'FEMALE',
-      guardianName: 'Suresh Kumar',
-      photoIdType: 'AADHAAR',
-      photoIdLast4: '4321',
-      needsGroundFloor: i % 10 === 0,
-      needsScribe: i % 30 === 0,
-      photoKey,
-      photoVersion: 1,
-      signatureKey,
-    });
-    await deliver('AllocationChanged', {
-      candidateId,
-      examId: EXAM,
-      allocationVersion: 1,
+      allocationVersion,
       runId: randomUUID(),
-      centreShiftId: `C01${i % 3}:S1`,
-      seatKind: 'GENERAL',
-      active: true,
+      centreShiftId,
+      seatKind: centreShiftId ? 'GENERAL' : null,
+      active: centreShiftId !== null,
       reason: 'BASE_RUN',
     });
+  const venue = (c: string) =>
+    deliver('CentreShiftConfigured', {
+      centreShiftId: `${c}:S1`,
+      examId: EXAM,
+      centreCode: c,
+      districtCode: 'D01',
+      shiftId: 'S1',
+      generalSeats: 400,
+      groundFloorSeats: 30,
+      scribeSlots: 10,
+      status: 'ACTIVE',
+      venue: {
+        name: `Government School ${c}`,
+        address: `${c} School Road, District 1`,
+        startsAt: '2027-02-14T04:00:00.000Z',
+        reportingAt: '2027-02-14T02:30:00.000Z',
+        gateClosesAt: '2027-02-14T03:30:00.000Z',
+      },
+      version: 1,
+    });
+  const cardOf = async (candidateId: string) =>
+    (await database.db.select().from(admitCard).where(eq(admitCard.candidateId, candidateId)))[0];
+
+  /** One candidate as allocation and application describe them, with a photo and signature in the upload bucket. */
+  async function seatCandidate(i: number, photo = true, centreShiftId = `C01${i % 3}:S1`) {
+    const candidateId = randomUUID();
+    if (photo) await uploadImages(candidateId, i);
+    await deliver('ApplicationSubmitted', application(candidateId, i));
+    await seat(candidateId, 1, centreShiftId);
     const identity = signIdentity({ userId: randomUUID(), role: 'CANDIDATE', candidateId }, SECRET);
     return { candidateId, identity };
   }
@@ -201,27 +228,7 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     database = createDatabase({ url: testDb.url, tables, maxConnections: 8 });
     await runPlatformMigrations(database);
     await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
-    for (let c = 0; c < 3; c++) {
-      await deliver('CentreShiftConfigured', {
-        centreShiftId: `C01${c}:S1`,
-        examId: EXAM,
-        centreCode: `C01${c}`,
-        districtCode: 'D01',
-        shiftId: 'S1',
-        generalSeats: 400,
-        groundFloorSeats: 30,
-        scribeSlots: 10,
-        status: 'ACTIVE',
-        venue: {
-          name: `Government School ${c}`,
-          address: `${c} School Road, District 1`,
-          startsAt: '2027-02-14T04:00:00.000Z',
-          reportingAt: '2027-02-14T02:30:00.000Z',
-          gateClosesAt: '2027-02-14T03:30:00.000Z',
-        },
-        version: 1,
-      });
-    }
+    for (let c = 0; c < 3; c++) await venue(`C01${c}`);
     for (let i = 1; i <= SAMPLE; i++) candidates.push(await seatCandidate(i));
     const { channel } = await broker();
     await declareQueue(channel, bulkQueue, [
@@ -485,19 +492,39 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     ).toBe('READY');
   });
 
-  it('marks a card FAILED, without retrying, when the photo is missing', async () => {
-    const broken = await seatCandidate(SAMPLE + 2, false);
+  it('retries a card whose photo is not there yet, and fails it (job closed) only on the last delivery', async () => {
+    const slow = await seatCandidate(SAMPLE + 2, false);
+    const broken = await seatCandidate(SAMPLE + 3, false);
     await releaseCards(
       { database, clock, outbox: out, qrSecret: QR_SECRET, bulkQueue: bulkQueue.name },
       EXAM,
     );
-    await database.db.transaction((tx) => generateCard(worker(), broken.candidateId, 1, tx));
-    const [card] = await database.db
-      .select()
-      .from(admitCard)
-      .where(eq(admitCard.candidateId, broken.candidateId));
+    // Not the last delivery: the job throws for the retry ladder; the card stays GENERATING, its job open.
+    await expect(
+      database.db.transaction((tx) => generateCard(worker(), slow.candidateId, 1, tx)),
+    ).rejects.toThrow(CardInputsPendingError);
+    expect((await cardOf(slow.candidateId))!.status).toBe('GENERATING');
+    // The upload becomes readable; the retry draws the card.
+    await uploadImages(slow.candidateId, SAMPLE + 2);
+    await database.db.transaction((tx) => generateCard(worker(), slow.candidateId, 1, tx));
+    expect((await cardOf(slow.candidateId))!.status).toBe('READY');
+
+    // Still missing on the last delivery: FAILED with the reason, the job closed, and the admin count shows it.
+    await database.db.transaction((tx) =>
+      generateCard(worker(), broken.candidateId, 1, tx, { lastAttempt: true }),
+    );
+    const card = await cardOf(broken.candidateId);
     expect(card).toMatchObject({ status: 'FAILED', objectKey: null });
     expect(card!.error).toMatch(/photo or signature/);
+    const [job] = await database.db
+      .select()
+      .from(cardJob)
+      .where(eq(cardJob.candidateId, broken.candidateId));
+    expect(job).toMatchObject({ status: 'FAILED' });
+    const controller = signIdentity({ userId: randomUUID(), role: 'CONTROLLER' }, SECRET);
+    expect(
+      (await inject(api, { url: `/admin/admit-cards?examId=${EXAM}`, headers: controller })).json(),
+    ).toMatchObject({ failed: 1, cards: { FAILED: 1 } });
     // Invariant 8 in the database: one current card per candidate.
     await expect(
       database.pool.query(
@@ -507,5 +534,80 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
         [broken.candidateId, EXAM, randomBytes(32)],
       ),
     ).rejects.toThrow(/one_current_card/);
+  });
+
+  it('cards a candidate whose venue arrives after the release', async () => {
+    const early = await seatCandidate(SAMPLE + 4, true, 'C099:S1');
+    const deps = {
+      database,
+      clock,
+      outbox: out,
+      logger,
+      qrSecret: QR_SECRET,
+      bulkQueue: bulkQueue.name,
+      staleAfterMs: 24 * 3600_000,
+      queuedMessages: () => Promise.resolve(1),
+    };
+    expect((await reconcileCards(deps)).queued).toBe(0);
+    expect(await cardOf(early.candidateId)).toBeUndefined();
+    await venue('C099');
+    expect((await reconcileCards(deps)).queued).toBe(1);
+    await database.db.transaction((tx) => generateCard(worker(), early.candidateId, 1, tx));
+    expect((await cardOf(early.candidateId))!.status).toBe('READY');
+  });
+
+  it('never hands out a card for a seat, name or photo that has since changed (invariant 8, FR-CARD-001A)', async () => {
+    const statusOf = async (c: { identity: Record<string, string> }) => {
+      const shown = (await inject(api, { url: '/me/admit-card', headers: c.identity })).json<{
+        status: string;
+      }>().status;
+      const download = await inject(api, {
+        method: 'POST',
+        url: '/me/admit-card/download',
+        headers: c.identity,
+      });
+      return { shown, download: download.statusCode, body: download.json<{ status?: string }>() };
+    };
+    const [, , moved, renamed, rephotographed] = candidates;
+    for (const c of [moved, renamed, rephotographed]) {
+      expect((await statusOf(c!)).shown).toBe('READY');
+    }
+
+    // A newer seat: the old card shows SUPERSEDED and is not downloadable.
+    await seat(moved!.candidateId, 2, 'C012:S1');
+    expect(await statusOf(moved!)).toMatchObject({
+      shown: 'SUPERSEDED',
+      download: 409,
+      body: { status: 'SUPERSEDED' },
+    });
+    // The seat withdrawn.
+    await seat(moved!.candidateId, 3, null);
+    expect(await statusOf(moved!)).toMatchObject({ shown: 'WITHDRAWN', download: 409 });
+
+    // A corrected name (application version 2); a late replay of the original does not undo it.
+    const i = candidates.indexOf(renamed!) + 1;
+    await deliver(
+      'ApplicationCorrected',
+      application(renamed!.candidateId, i, 'Corrected Name'),
+      2,
+    );
+    await deliver('ApplicationSubmitted', application(renamed!.candidateId, i), 1);
+    const [subject] = await database.db
+      .select()
+      .from(cardCandidate)
+      .where(eq(cardCandidate.candidateId, renamed!.candidateId));
+    expect(subject).toMatchObject({ version: 2, printable: { fullName: 'Corrected Name' } });
+    expect(await statusOf(renamed!)).toMatchObject({ shown: 'SUPERSEDED', download: 409 });
+
+    // A new photo.
+    await deliver('CandidatePhotoChanged', {
+      applicationId: randomUUID(),
+      candidateId: rephotographed!.candidateId,
+      photoKey: `photos/${rephotographed!.candidateId}/2.png`,
+      photoVersion: 2,
+    });
+    expect(await statusOf(rephotographed!)).toMatchObject({ shown: 'SUPERSEDED', download: 409 });
+    // Others are untouched.
+    expect((await statusOf(candidates[0]!)).shown).toBe('READY');
   });
 });

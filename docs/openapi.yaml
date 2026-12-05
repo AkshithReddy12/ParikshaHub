@@ -259,7 +259,9 @@ paths:
   /me/admit-card:
     get:
       tags: [Admit card]
-      summary: My card status and approximate queue position (read model, no DB scans)
+      summary: >-
+        My card status and approximate queue position. A card printed for an older seat, application or photo is shown
+        as SUPERSEDED (WITHDRAWN when the seat is gone) and cannot be downloaded
       responses:
         '200': { description: 'OK', content: { application/json: { schema: { $ref: '#/components/schemas/CardStatus' } } } }
   /me/admit-card/download:
@@ -896,6 +898,7 @@ paths:
                   examId: { type: string }
                   releasedAt: { type: [string, 'null'], format: date-time }
                   seated: { type: integer }
+                  failed: { type: integer, description: Cards that could not be drawn (bad or missing photo) }
                   cards:
                     type: object
                     additionalProperties: { type: integer }

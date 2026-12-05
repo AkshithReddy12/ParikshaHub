@@ -39,7 +39,10 @@ export interface Venue {
   readonly gateClosesAt: string;
 }
 
-/** The candidate side of a card, projected from ApplicationSubmitted (data-model.md §6). */
+/**
+ * The candidate side of a card, projected from ApplicationSubmitted and ApplicationCorrected (full state, newer
+ * application versions only) and CandidatePhotoChanged (newer photo versions only). data-model.md §6.
+ */
 export const cardCandidate = pgTable('card_candidate', {
   candidateId: uuid('candidate_id').primaryKey(),
   applicationId: uuid('application_id').notNull(),
@@ -52,6 +55,8 @@ export const cardCandidate = pgTable('card_candidate', {
   photoKey: text('photo_key').notNull(),
   photoVersion: integer('photo_version').notNull(),
   signatureKey: text('signature_key').notNull(),
+  /** The application's aggregate version: a correction raises it, and a card printed from an older one is stale. */
+  version: integer('version').notNull().default(1),
 });
 
 /** The candidate's current seat, projected from AllocationChanged (newer allocation versions only). */
@@ -111,6 +116,8 @@ export const admitCard = pgTable(
     allocationVersion: integer('allocation_version').notNull(),
     centreShiftId: text('centre_shift_id').notNull(),
     photoVersion: integer('photo_version').notNull(),
+    /** The application version whose printable data this card shows (FR-CARD-001A). */
+    candidateVersion: integer('candidate_version').notNull().default(1),
     objectKey: text('object_key'),
     sha256: bytea('sha256'),
     /** sha256 of the QR token printed on the card; the token itself is derived from a secret, never stored. */
@@ -154,7 +161,7 @@ export const cardJob = pgTable(
     cardVersion: integer('card_version').notNull(),
     priority: jobPriority('priority').notNull(),
     enqueueSeq: bigserial('enqueue_seq', { mode: 'number' }).notNull(),
-    /** QUEUED | DONE */
+    /** QUEUED | DONE | FAILED (the card could not be drawn; the job is closed) */
     status: text('status').notNull(),
     /** Times the job was (re)sent to the queue: 1 at release, +1 per reconciler resend. */
     sends: integer('sends').notNull().default(1),
@@ -162,7 +169,7 @@ export const cardJob = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.candidateId, t.cardVersion] }),
-    check('job_status_known', sql`${t.status} IN ('QUEUED', 'DONE')`),
+    check('job_status_known', sql`${t.status} IN ('QUEUED', 'DONE', 'FAILED')`),
   ],
 );
 

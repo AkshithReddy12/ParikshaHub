@@ -29,7 +29,7 @@ import {
 import { Redis } from 'ioredis';
 import { z } from 'zod';
 import { buildAdmitCard } from './app.js';
-import { QUEUES, cardJobs, reconcileCards } from './cards.js';
+import { CARD_RETRY_MS, QUEUES, cardJobs, reconcileCards } from './cards.js';
 import { PROJECTED_EVENTS, project } from './projections.js';
 import { tables } from './schema.js';
 import { S3CardStore } from './storage.js';
@@ -77,8 +77,6 @@ export const cardWorkerEnvSchema = refuseLocalDefaults(
 );
 
 const EVENT_RETRY_MS = [5_000, 30_000, 300_000];
-/** events.md §3: cards.priority and cards.bulk retry after 5 s, 30 s, 5 min, then cards DLQ. */
-const CARD_RETRY_MS = [5_000, 30_000, 300_000];
 
 type Config = z.output<typeof baseEnvSchema> &
   z.output<z.ZodObject<typeof s3Env>> & {
