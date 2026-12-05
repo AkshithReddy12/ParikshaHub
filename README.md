@@ -26,7 +26,19 @@ At this step the command starts the data stores and broker only:
 | RabbitMQ management UI | http://localhost:15672 (`ph` / `ph_local_only`) |
 | SeaweedFS S3 API | http://localhost:8333 |
 
-_To come: tests, scenario runner, load test, scaling a worker, demo logins, live URL, video link._
+### Developing
+
+Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; `npm i -g pnpm` or `corepack enable`).
+
+```sh
+pnpm install
+pnpm check        # format check, lint, build, typecheck and tests: the same steps CI runs
+```
+
+Single steps: `pnpm lint`, `pnpm build`, `pnpm typecheck`, `pnpm test`, `pnpm format`. Packages build in dependency
+order, so run `pnpm build` before typecheck or tests when one package imports another.
+
+_To come: scenario runner, load test, scaling a worker, demo logins, live URL, video link._
 
 **Deployment.** The public demo runs everything in containers on one AWS EC2 instance (Postgres, SeaweedFS, RabbitMQ
 and Redis included), with the app services bundled into a few containers, HTTPS via Caddy, and daily EBS snapshots.
