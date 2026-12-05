@@ -17,6 +17,7 @@
     "@ph/echo": "workspace:*",
     "@ph/gateway": "workspace:*",
     "@ph/payment": "workspace:*",
+    "@ph/scanning": "workspace:*",
     "@ph/platform": "workspace:*",
     "@ph/sim-payment-gateway": "workspace:*"
   }

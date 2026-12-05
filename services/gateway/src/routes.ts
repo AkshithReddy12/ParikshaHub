@@ -43,6 +43,8 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
       upstream: config.ADMITCARD_URL,
       access: ['CONTROLLER', 'BOARD_ADMIN'],
     },
+    // scanning: a hub's own upload sessions (the hub comes from the session)
+    { prefix: '/hub/sessions', upstream: config.SCANNING_URL, access: ['HUB'] },
   ];
 }
 

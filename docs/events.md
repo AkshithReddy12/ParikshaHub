@@ -72,7 +72,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | `allocation.runs` | allocation | allocation-worker | `RunAllocation`, `PublishAllocations` | 1 | 30 s ×3 | `allocation.runs.dlq` | One run per exam at a time (Postgres session advisory lock held for the job). Resumable: chunks commit with the run's progress |
 | `cards.priority` | admitcard | card-worker (dedicated consumer and channel) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.priority.dlq` | Reissues: photo change, reallocation (Scenario 5) |
 | `cards.bulk` | admitcard (release and gap checker) | card-worker | `GenerateCard` | 4 (`CARD_BULK_PREFETCH`) | 5 s, 30 s, 5 min | `cards.bulk.dlq` | Bulk release. A worker killed mid-card loses nothing: the unacked message is redelivered and overwrites the same key |
-| `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 | 5 s, 30 s, 5 min | `scan.ingest.dlq` | Corrupt image → quarantine, not retry |
+| `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 (`INGEST_PREFETCH`) | 5 s, 30 s, 5 min | `scan.ingest.dlq` | One job per logical sheet, sent when the sheet is first received. Corrupt image → quarantine, not retry |
 | `scoring.chunks` | evaluation | scoring-worker | `ScoreChunk` | 1 | 10 s, 1 min, 5 min | `scoring.chunks.dlq` | 1,000 sheets per chunk |
 | `notify.whatsapp` | notification | whatsapp-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.whatsapp.dlq` | Token bucket in Redis |
 | `notify.sms` | notification | sms-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.sms.dlq` | 100/s shared token bucket |
@@ -188,7 +188,7 @@ photo, date of birth or ID number.
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|
-| `BatchCommitted` | 1.0 | `hubId, batchId, sessionId, manifestCount, acceptedCount, quarantinedCount` | (admin) |
+| `BatchCommitted` | 1.0 | `hubId, batchId, sessionId, manifestCount, acceptedCount, quarantinedCount, conflictCount` (counts at commit; ingestion may still quarantine) | (admin) |
 | `SheetAccepted` | 1.0 | `sheetId, examId, shiftId, rollNo, sheetSerial, sha256, objectKey, responses[150], readable: boolean, unreadableReason?` | evaluation |
 | `SheetQuarantined` | 1.0 | `hubId, batchId, sheetKey, reason, objectKey` | (alerts) |
 | `SheetFlagged` | 1.0 | `examId, shiftId, rollNo?, sheetId? (absent for MISSING_SHEET_SUSPECTED), flag (ABSENT_WITH_SHEET / CHECKSUM_CONFLICT / MISSING_SHEET_SUSPECTED), detail` | evaluation |
@@ -236,7 +236,7 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 | `RunAllocation` | `allocation.runs` | `runId` | run status machine (computed, finalised and failed runs no-op); chunks commit with `written`, so a redelivery resumes; result hash must match on resume |
 | `PublishAllocations` | `allocation.runs` | `runId` | queued on approval; batches commit with the run's `publish_cursor`, then `published_at` |
 | `GenerateCard` | `cards.priority` / `cards.bulk` | `candidateId, cardVersion` | Aggregate `CardJob`/`{candidateId}:v{cardVersion}`, version = send number (1 at release, +1 per gap-checker resend). The worker claims the card (`QUEUED`/`GENERATING` → `GENERATING`; a `READY`, `FAILED` or superseded card → ack and skip), writes the PDF to the deterministic key `cards/{candidateId}/v{n}.pdf`, then sets `READY`, marks the job `DONE` and adds `AdmitCardReady` in one transaction, then acks |
-| `IngestSheet` | `scan.ingest` | `sessionId, sheetKey, objectKey, sha256` | unique logical sheet key |
+| `IngestSheet` | `scan.ingest` | `sheetId` | Sent once, in the transaction that creates the logical sheet (unique key), so a resent sheet or batch queues nothing. The worker locks the sheet and acts only while it is `RECEIVED`: responses, `ACCEPTED` and `SheetAccepted` commit together, then the ack; a redelivery finds it `ACCEPTED` and does nothing |
 | `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | chunk status; unique mark per (sheet, key version) |
 | `SendNotification` | `notify.whatsapp` / `notify.sms` | `channelDeliveryId` | unique row; `SENDING` before call; vendor idempotency key = row id |
 | `DeliverRevision` | `department.delivery` | `deliveryId` | delivery id header; department dedups |

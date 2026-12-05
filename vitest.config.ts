@@ -48,7 +48,8 @@ export default defineConfig({
         test: {
           name: 'e2e',
           include: ['tests/e2e/**/*.e2e.test.ts'],
-          testTimeout: 30_000,
+          // Room to wait out the login rate limit once (tests/e2e/login.ts).
+          testTimeout: 100_000,
           fileParallelism: false,
         },
       },

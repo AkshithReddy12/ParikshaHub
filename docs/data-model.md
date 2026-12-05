@@ -679,33 +679,42 @@ CREATE TABLE card_job (
 
 ## 7. scanning
 
+Migration: `services/scanning/drizzle/0000_scanning.sql`. Attendance (FR-ATT, Scenario 16) and manual review
+(FR-SCAN-006) come later.
+
 ```sql
 CREATE TYPE session_status AS ENUM ('OPEN','COMMITTED');
 CREATE TABLE upload_session (
   id             uuid PRIMARY KEY,
-  hub_id         text NOT NULL,
+  hub_id         text NOT NULL,                               -- from the hub's session, never the request
   batch_id       text NOT NULL,
   exam_id        text NOT NULL,
   shift_id       text NOT NULL,
   manifest_count int  NOT NULL,
-  manifest_hash  bytea NOT NULL,
+  manifest_hash  bytea NOT NULL,                              -- sha256 of the sorted manifest: same batch id, same sheets
   status         session_status NOT NULL,
   opened_at      timestamptz NOT NULL,
   committed_at   timestamptz,
-  UNIQUE (hub_id, batch_id)                                   -- re-upload of a batch reopens the same session
+  CONSTRAINT one_session_per_batch UNIQUE (hub_id, batch_id)  -- re-upload of a batch reopens the same session
 );
+
+-- EXPECTED until the sheet arrives; then RECEIVED (new sheet, ingest job queued), DUPLICATE (same sheet and checksum
+-- already in, from another batch) or CONFLICT (same sheet, another checksum). The ingest worker moves RECEIVED to
+-- ACCEPTED or QUARANTINED.
 CREATE TYPE entry_status AS ENUM ('EXPECTED','RECEIVED','ACCEPTED','QUARANTINED','DUPLICATE','CONFLICT');
 CREATE TABLE manifest_entry (
   session_id     uuid NOT NULL REFERENCES upload_session(id),
   sheet_key      text NOT NULL,                               -- '{exam}:{shift}:{roll}:{serial}'
   sha256         bytea NOT NULL,
   status         entry_status NOT NULL,
-  object_key     text,
-  PRIMARY KEY (session_id, sheet_key)
+  sheet_id       uuid,                                        -- the logical sheet it delivered or met
+  received_at    timestamptz,
+  PRIMARY KEY (session_id, sheet_key),
+  CONSTRAINT received_has_sheet CHECK (status = 'EXPECTED' OR (sheet_id IS NOT NULL AND received_at IS NOT NULL))
 );
+CREATE INDEX manifest_entry_sheet ON manifest_entry (sheet_id);
 
-CREATE TYPE sheet_state AS ENUM ('RECEIVED','ACCEPTED','NEEDS_REVIEW','QUARANTINED','ABSENT_WITH_SHEET',
-                                 'MISSING_SHEET','UNRESOLVABLE','SCORABLE');
+CREATE TYPE sheet_state AS ENUM ('RECEIVED','ACCEPTED','QUARANTINED');
 CREATE TABLE answer_sheet (
   id             uuid PRIMARY KEY,
   exam_id        text NOT NULL,
@@ -715,19 +724,21 @@ CREATE TABLE answer_sheet (
   sha256         bytea NOT NULL,
   object_key     text NOT NULL,                               -- sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png
   hub_id         text NOT NULL,
-  batch_id       text NOT NULL,
+  batch_id       text NOT NULL,                               -- the batch that first delivered it
   state          sheet_state NOT NULL,
   uploaded_at    timestamptz NOT NULL,
-  version        bigint NOT NULL DEFAULT 1,
-  UNIQUE (exam_id, shift_id, roll_no, sheet_serial)           -- INV 4: no duplicate logical sheet
+  ingested_at    timestamptz,
+  readable       boolean,                                     -- false: kept, but the machine could not read it
+  reason         text,                                        -- NO_OMR_DATA / ROLL_MISMATCH, or why QUARANTINED
+  CONSTRAINT one_logical_sheet UNIQUE (exam_id, shift_id, roll_no, sheet_serial)  -- INV 4: no duplicate sheet
 );
 CREATE TABLE sheet_conflict (                                 -- same key, different checksum: never overwrite
-  sheet_id       uuid NOT NULL REFERENCES answer_sheet(id),
-  other_sha256   bytea NOT NULL,
-  other_object_key text NOT NULL,
-  hub_id         text NOT NULL,
-  batch_id       text NOT NULL,
-  at             timestamptz NOT NULL,
+  sheet_id         uuid NOT NULL REFERENCES answer_sheet(id),
+  other_sha256     bytea NOT NULL,
+  other_object_key text NOT NULL,                             -- its own key (the checksum is in it)
+  hub_id           text NOT NULL,
+  batch_id         text NOT NULL,
+  at               timestamptz NOT NULL,
   PRIMARY KEY (sheet_id, other_sha256)
 );
 CREATE TABLE sheet_response (                                 -- FR-SCAN-009; re-scoring never re-reads images
@@ -735,28 +746,6 @@ CREATE TABLE sheet_response (                                 -- FR-SCAN-009; re
   q_no           smallint NOT NULL CHECK (q_no BETWEEN 1 AND 150),
   marked         text NOT NULL,                               -- '', 'A', 'AC', '?' (unreadable)
   PRIMARY KEY (sheet_id, q_no)
-);
-
-CREATE TABLE attendance_record (                              -- raw, idempotent by record id (FR-ATT-002)
-  record_id      text PRIMARY KEY,
-  exam_id        text NOT NULL,
-  shift_id       text NOT NULL,
-  roll_no        text NOT NULL,
-  status         text NOT NULL,                               -- PRESENT | ABSENT
-  effective_at   timestamptz NOT NULL,
-  source         text NOT NULL,
-  received_at    timestamptz NOT NULL
-);
-CREATE TABLE attendance_state (                               -- latest effective_at wins (FR-ATT-005)
-  exam_id        text NOT NULL,
-  shift_id       text NOT NULL,
-  roll_no        text NOT NULL,
-  status         text NOT NULL,
-  effective_at   timestamptz NOT NULL,
-  winning_record text NOT NULL REFERENCES attendance_record(record_id),
-  conflict_open  boolean NOT NULL DEFAULT false,
-  version        bigint NOT NULL DEFAULT 1,
-  PRIMARY KEY (exam_id, shift_id, roll_no)
 );
 ```
 
@@ -1113,7 +1102,7 @@ CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
 |---|---|---|---|
 | ph-application | `incoming/{uploadId}` (browser uploads, presigned), then after verification the service writes `photos/{applicationId}/v{n}.{jpg\|png}`, `signatures/{applicationId}/v{n}.{jpg\|png}`, `docs/{applicationId}/{type}/v{n}` (never presigned for upload, so a verified file cannot change) | application | admitcard (photos, signatures) |
 | ph-cards | `cards/{candidateId}/v{version}.pdf` | admitcard | — (presigned to owner) |
-| ph-scanning | `sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png`, `quarantine/...` | scanning | evaluation reviewers via presigned URL for assigned tasks |
+| ph-scanning | `sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png` (a quarantined or conflicting scan keeps its own key; the checksum is in it) | scanning | evaluation reviewers via presigned URL for assigned tasks |
 | ph-allocation | `snapshots/{snapshotId}.json.gz`, `runs/{runId}.jsonl.gz` | allocation | — |
 | ph-evaluation | `normalised/{exam}/n{number}.jsonl.gz` (marks referenced by `NormalisationComputed`) | evaluation | results |
 | ph-results | `results/{exam}/rev{n}.jsonl.gz` | results | public-read (result snapshots), notification (selection lists) |
