@@ -7,6 +7,9 @@ const registry: Record<string, ComponentStarter> = {
   application: async (env) => (await import('@ph/application')).start(env),
   payment: async (env) => (await import('@ph/payment')).start(env),
   'payment-reconciler': async (env) => (await import('@ph/payment')).startReconciler(env),
+  catalog: async (env) => (await import('@ph/catalog')).start(env),
+  allocation: async (env) => (await import('@ph/allocation')).start(env),
+  'allocation-worker': async (env) => (await import('@ph/allocation')).startWorker(env),
   'sim-payment-gateway': async (env) => (await import('@ph/sim-payment-gateway')).start(env),
 };
 

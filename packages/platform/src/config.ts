@@ -69,6 +69,7 @@ export const LOCAL_DEFAULT_SECRETS: ReadonlySet<string> = new Set([
   '6c6f63616c2d6d6f62696c652d6b65792d6e6f742d666f722d70726f64756374',
   '6c6f63616c2d6669656c642d6b65792d2d6e6f742d666f722d70726f64756374',
   'ph_application_local_secret',
+  'ph_allocation_local_secret',
   'parikshahub-demo',
 ]);
 

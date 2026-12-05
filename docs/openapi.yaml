@@ -636,9 +636,13 @@ paths:
     get:
       tags: [Admin]
       summary: List centres with per-shift capacity
+      description: Up to 500 centres in code order; when there are more, X-Next-Cursor carries the cursor for the next page.
       parameters: [{ name: district, in: query, schema: { type: string } }, { $ref: '#/components/parameters/Cursor' }]
       responses:
-        '200': { description: 'OK', content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Centre' } } } } }
+        '200':
+          description: 'OK'
+          headers: { X-Next-Cursor: { schema: { type: string } } }
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Centre' } } } }
   /admin/catalog/centres/{centreCode}:
     put:
       tags: [Admin]
@@ -646,7 +650,8 @@ paths:
       description: |
         Validation (FR-CENT-002): seats positive, general + ground-floor seats between 200 and 1,200 per shift,
         scribe slots ≤ ground-floor seats. Capacity cannot be reduced below seats already allocated for that
-        centre-shift (409). Every change is versioned and audited and emits CentreShiftConfigured.
+        centre-shift (409, enforced by allocation's seat checks for now). Every change is versioned and audited and emits
+        CentreShiftConfigured. If-Match carries the centre version (ETag); a stale one answers 409.
         Cancellation uses POST /admin/centres/{centreCode}/cancel.
       parameters: [{ $ref: '#/components/parameters/IfMatch' }, { $ref: '#/components/parameters/IdempotencyKey' }, { name: centreCode, in: path, required: true, schema: { type: string } }]
       requestBody:
@@ -665,7 +670,7 @@ paths:
         '200': { description: 'OK', content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Shift' } } } } }
     put:
       tags: [Admin]
-      summary: Upsert shifts (each with its own paper)
+      summary: Upsert shifts (each with its own paper); changed times re-publish every centre-shift of the shift
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
         required: true
@@ -736,15 +741,28 @@ paths:
               properties:
                 examId: { type: string }
                 verifyOnly: { type: boolean, description: Recompute a finalised snapshot and compare hashes, write nothing }
+      description: |
+        The worker freezes the snapshot when it starts the run (eligible candidates, active capacities, latest proximity
+        policy), computes it and writes it in resumable chunks; the run is then COMPUTED and waits for approval.
+        409 BASE_RUN_EXISTS when the exam already has a base run that has not failed; 409 NO_FINALISED_RUN for
+        verifyOnly without a finalised run. Controller only.
       responses:
         '202': { description: 'Run queued', content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
     get:
       tags: [Admin]
-      summary: List runs
+      summary: List runs (controller, board admin)
       parameters: [{ name: examId, in: query, required: true, schema: { type: string } }]
       responses:
         '200': { description: 'OK', content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AllocationRun' } } } } }
+  /admin/allocation/runs/{runId}:
+    get:
+      tags: [Admin]
+      summary: One run with its progress and summary (controller, board admin)
+      parameters: [{ name: runId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: 'OK', content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
   /admin/allocation/runs/{runId}/approve:
     post:
       tags: [Admin]
@@ -752,11 +770,38 @@ paths:
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { name: runId, in: path, required: true, schema: { type: string } }]
       responses:
         '200': { description: 'Finalised (or already)', content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
   /admin/allocation/exceptions:
     get:
       tags: [Admin]
-      summary: Unallocated candidates with reason codes
+      summary: Unallocated candidates of the exam's base run, with reason codes (controller, board admin)
       parameters: [{ name: examId, in: query, required: true, schema: { type: string } }, { $ref: '#/components/parameters/Cursor' }]
+      responses:
+        '200':
+          description: 'OK (500 per page, by candidate id)'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runId: { type: [string, 'null'] }
+                  nextCursor: { type: [string, 'null'] }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        candidateId: { type: string }
+                        applicationId: { type: string }
+                        reason: { type: string, enum: [NO_ACCESSIBLE_SEAT, NO_SEAT_IN_RANGE] }
+                        districtPrefs: { type: array, items: { type: string } }
+                        needsGroundFloor: { type: boolean }
+                        needsScribe: { type: boolean }
+  /admin/allocation/seats:
+    get:
+      tags: [Admin]
+      summary: Capacity and seats used per centre-shift (controller, board admin)
+      parameters: [{ name: examId, in: query, required: true, schema: { type: string } }, { name: district, in: query, schema: { type: string } }]
       responses:
         '200': { description: 'OK' }
   /admin/centres/{centreCode}/cancel:
@@ -1365,14 +1410,24 @@ components:
       type: object
       properties:
         runId: { type: string }
+        examId: { type: string }
         runNo: { type: integer }
         type: { type: string, enum: [BASE, DELTA] }
         status: { type: string, enum: [QUEUED, RUNNING, COMPUTED, FINALISED, FAILED] }
-        snapshotHash: { type: string }
+        verifyOf: { type: [string, 'null'], description: For verifyOnly runs, the run whose snapshot was recomputed }
+        snapshotHash: { type: [string, 'null'] }
         algorithmVersion: { type: string }
-        resultHash: { type: string }
-        allocated: { type: integer }
-        exceptions: { type: integer }
+        resultHash: { type: [string, 'null'] }
+        total: { type: [integer, 'null'], description: Candidates in the snapshot }
+        written: { type: integer, description: Placements committed so far }
+        allocated: { type: [integer, 'null'] }
+        exceptions: { type: [integer, 'null'] }
+        summary: { type: [object, 'null'], description: 'Preference ranks, seat kinds, exception reasons, seats, released ground-floor seats' }
+        published: { type: boolean, description: Every AllocationChanged of a finalised run is queued }
+        error: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        computedAt: { type: [string, 'null'], format: date-time }
+        finalisedAt: { type: [string, 'null'], format: date-time }
     ResultRevision:
       type: object
       properties:
@@ -1475,7 +1530,7 @@ components:
               groundFloorSeats: { type: integer, minimum: 0 }
               scribeSlots: { type: integer, minimum: 0 }
               status: { type: string, enum: [ACTIVE, CANCELLED], readOnly: true }
-              allocated: { type: integer, readOnly: true }
+              version: { type: integer, readOnly: true }
     Shift:
       type: object
       required: [id, examId, startsAt, reportingAt, gateClosesAt, paperId]

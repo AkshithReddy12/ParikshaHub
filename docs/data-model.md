@@ -275,7 +275,8 @@ CREATE TABLE centre (
   code          text PRIMARY KEY,                             -- sort order for allocation
   district_code text NOT NULL REFERENCES district(code),
   name          text NOT NULL,
-  address       text NOT NULL
+  address       text NOT NULL,
+  version       bigint NOT NULL DEFAULT 1                     -- If-Match / ETag on PUT /admin/catalog/centres/{code}
 );
 CREATE TABLE shift (
   id            text PRIMARY KEY,                             -- 'S1','S2','S3' (sort order)
@@ -298,6 +299,17 @@ CREATE TABLE centre_shift (
   UNIQUE (centre_code, shift_id)
 );
 -- Total seats = general_seats + ground_floor_seats. Brief range 200..1,200 is validated in the API.
+-- Each change to a centre-shift (capacity, venue, shift times) increments its version and emits
+-- CentreShiftConfigured with the full state.
+CREATE TABLE config_change (                                  -- audit of every change, FR-CENT-004
+  seq           bigserial PRIMARY KEY,
+  actor         text NOT NULL,                                -- user id from the gateway identity
+  entity        text NOT NULL,                                -- district | proximity_policy | centre | centre_shift | shift
+  entity_id     text NOT NULL,
+  version       bigint NOT NULL,
+  body          jsonb NOT NULL,                               -- the new state
+  at            timestamptz NOT NULL
+);                                                            -- append-only (trigger refuses UPDATE and DELETE)
 CREATE TABLE department (
   id            text PRIMARY KEY,
   name          text NOT NULL,
@@ -429,65 +441,100 @@ indexes above remain the backstop if that logic is ever wrong.
 ## 5. allocation
 
 ```sql
--- Projection of eligible candidates (from ApplicationSubmitted/Corrected + FeePaid/FeeWaived).
+-- Projection of candidates (from ApplicationSubmitted + FeePaid/FeeWaived); allocation never reads application's DB.
 CREATE TABLE alloc_candidate (
   candidate_id       uuid PRIMARY KEY,
   application_id     uuid NOT NULL UNIQUE,
   exam_id            text NOT NULL,
   submitted_at       timestamptz NOT NULL,
   district_prefs     text[] NOT NULL,
-  needs_ground_floor boolean NOT NULL,
+  needs_ground_floor boolean NOT NULL,                        -- true whenever needs_scribe (D-03)
   needs_scribe       boolean NOT NULL,
-  fee_settled        boolean NOT NULL DEFAULT false          -- PAID or WAIVED (D-15)
+  fee_settled        boolean NOT NULL DEFAULT false           -- exam fee PAID or WAIVED (D-15): only these are eligible
 );
--- Projection of capacity (from catalog events), plus live counters. INV 2.
+CREATE INDEX alloc_candidate_eligible ON alloc_candidate (exam_id, submitted_at, application_id) WHERE fee_settled;
+-- A fee event that arrived before its ApplicationSubmitted (two producers, either order); consumed on submission.
+CREATE TABLE alloc_settled_fee (application_id uuid PRIMARY KEY);
+-- Proximity policy versions (from ProximityPolicyPublished). A run uses the latest version.
+CREATE TABLE alloc_proximity (
+  version        int  NOT NULL,
+  district_code  text NOT NULL,
+  nearby         text[] NOT NULL,                             -- ordered
+  PRIMARY KEY (version, district_code)
+);
+-- Capacity per centre-shift (from CentreShiftConfigured, newest version wins) and the seats claimed. INV 2.
 CREATE TABLE seat_counter (
   centre_shift_id    text PRIMARY KEY,
+  exam_id            text NOT NULL,
   district_code      text NOT NULL,
   centre_code        text NOT NULL,
   shift_id           text NOT NULL,
-  status             text NOT NULL,                           -- ACTIVE | CANCELLED
+  status             text NOT NULL CHECK (status IN ('ACTIVE','CANCELLED')),
   cap_general        int NOT NULL,
   cap_ground_floor   int NOT NULL,
-  cap_scribe         int NOT NULL,
+  cap_scribe         int NOT NULL,                            -- caps >= 0, cap_scribe <= cap_ground_floor
   used_general       int NOT NULL DEFAULT 0,
   used_ground_floor  int NOT NULL DEFAULT 0,                  -- includes scribe seats
   used_scribe        int NOT NULL DEFAULT 0,
-  released_gf_to_general int NOT NULL DEFAULT 0,              -- D-03 step 3
+  released_gf_to_general int NOT NULL DEFAULT 0,              -- D-03 step 3: set to cap_ground_floor - used_ground_floor
+                                                              -- in the transaction where pass 2 starts
+  config_version     bigint NOT NULL,                         -- CentreShiftConfigured version applied
   CHECK (used_scribe <= cap_scribe),
+  CHECK (used_scribe <= used_ground_floor),
   CHECK (used_ground_floor + released_gf_to_general <= cap_ground_floor),
-  CHECK (used_general <= cap_general + released_gf_to_general),
-  CHECK (status = 'ACTIVE' OR (used_general = 0 AND used_ground_floor = 0))  -- after delta run completes
+  CHECK (used_general <= cap_general + released_gf_to_general)
 );
+-- Every seat claim is an UPDATE of these counters in the same transaction as the allocation rows, so a claim that
+-- would overfill fails in the database whatever the code does (FR-ALLOC-003). The CANCELLED check (no seats used
+-- after a delta run) arrives with Scenario 3.
 
 CREATE TABLE allocation_snapshot (
-  id                 uuid PRIMARY KEY,
+  id                 uuid PRIMARY KEY,                        -- = the run that froze it (a retry overwrites the same object)
   exam_id            text NOT NULL,
   frozen_at          timestamptz NOT NULL,
   proximity_version  int NOT NULL,
-  snapshot_hash      bytea NOT NULL,                          -- sha256 of canonical input
-  object_key         text NOT NULL                            -- snapshot body in object storage
+  candidate_count    int NOT NULL,
+  centre_shift_count int NOT NULL,
+  snapshot_hash      bytea NOT NULL,                          -- sha256 of the canonical bytes (before gzip)
+  object_key         text NOT NULL                            -- snapshots/{id}.json.gz in ph-allocation
 );
 CREATE TYPE run_type   AS ENUM ('BASE','DELTA');
 CREATE TYPE run_status AS ENUM ('QUEUED','RUNNING','COMPUTED','FINALISED','FAILED');
 CREATE TABLE allocation_run (
   id                 uuid PRIMARY KEY,
   exam_id            text NOT NULL,
-  run_no             int  NOT NULL,                           -- 1 = base, 2.. = deltas
+  run_no             int  NOT NULL,                           -- 1, 2, ... per exam in request order
   type               run_type NOT NULL,
-  snapshot_id        uuid NOT NULL REFERENCES allocation_snapshot(id),
+  snapshot_id        uuid REFERENCES allocation_snapshot(id), -- set when the worker freezes the input
   parent_run_id      uuid REFERENCES allocation_run(id),
+  verify_of          uuid REFERENCES allocation_run(id),      -- verifyOnly: recompute that run's snapshot, write nothing
   algorithm_version  text NOT NULL,
-  cause              jsonb NOT NULL,                          -- e.g. {"centreCancelled": "C123:S2"}
+  cause              jsonb NOT NULL,                          -- e.g. {"base":true}, {"centreCancelled": "C123:S2"}
   status             run_status NOT NULL,
-  result_hash        bytea,
+  result_hash        bytea,                                   -- sha256 over the algorithm version and every placement
+  total              int,                                     -- candidates in the snapshot
+  written            int  NOT NULL DEFAULT 0,                 -- placements committed; a resumed worker starts here
+  allocated_count    int,
+  exception_count    int,
+  summary            jsonb,                                   -- preference ranks, seat kinds, exception reasons
+  publish_cursor     uuid,                                    -- last allocation id whose AllocationChanged is queued
+  published_at       timestamptz,
+  requested_by       text NOT NULL,
   approved_by        text,
+  created_at         timestamptz NOT NULL,
+  computed_at        timestamptz,
+  finalised_at       timestamptz,
+  error              text,
   UNIQUE (exam_id, run_no),
-  CHECK ((type = 'BASE') = (parent_run_id IS NULL))
+  CHECK ((type = 'BASE') = (parent_run_id IS NULL)),
+  CHECK (total IS NULL OR written <= total)
 );
+-- One base run per exam that has not failed (FR-ALLOC-007).
+CREATE UNIQUE INDEX one_live_base_run ON allocation_run (exam_id)
+  WHERE type = 'BASE' AND verify_of IS NULL AND status <> 'FAILED';
 CREATE TYPE seat_kind AS ENUM ('GENERAL','GROUND_FLOOR','SCRIBE');
 CREATE TABLE allocation (
-  id                 uuid PRIMARY KEY,
+  id                 uuid PRIMARY KEY,                        -- UUIDv7
   run_id             uuid NOT NULL REFERENCES allocation_run(id),
   candidate_id       uuid NOT NULL,
   exam_id            text NOT NULL,
@@ -495,18 +542,27 @@ CREATE TABLE allocation (
   seat_kind          seat_kind NOT NULL,
   allocation_version int  NOT NULL,                           -- 1, 2, ... per candidate
   active             boolean NOT NULL,
-  UNIQUE (candidate_id, allocation_version)
+  UNIQUE (candidate_id, exam_id, allocation_version)
 );
 CREATE UNIQUE INDEX one_active_seat ON allocation (candidate_id, exam_id) WHERE active;   -- INV 3
+CREATE INDEX allocation_by_run ON allocation (run_id, id);    -- publishing in id order after approval
 
 CREATE TABLE allocation_exception (
   candidate_id       uuid NOT NULL,
   run_id             uuid NOT NULL REFERENCES allocation_run(id),
-  reason             text NOT NULL,                           -- NO_ACCESSIBLE_SEAT | NO_SEAT_IN_RANGE
+  reason             text NOT NULL CHECK (reason IN ('NO_ACCESSIBLE_SEAT','NO_SEAT_IN_RANGE')),
   resolved_run_id    uuid REFERENCES allocation_run(id),
   PRIMARY KEY (candidate_id, run_id)
 );
 ```
+
+A run (`services/allocation/src/runs.ts`): the worker freezes eligible candidates, active capacities and the latest
+proximity policy in one repeatable-read transaction, writes the canonical bytes to object storage and their hash to
+`allocation_snapshot`, computes every placement in memory (pure function, `allocate.ts`), then writes placements in
+chunks of 5,000. Each chunk is one transaction: allocation rows, exceptions, seat counter claims and `written`. A worker
+that dies resumes at `written` after recomputing the same placements from the stored snapshot (the result hash must
+match). Approval sets `FINALISED` and queues `PublishAllocations`, which adds one `AllocationChanged` per seat in
+batches that commit with `publish_cursor`.
 
 ---
 
@@ -1011,7 +1067,7 @@ Credentials per service and these grants are declared in `infra/seaweedfs/s3.jso
 | Service | Copies | From events |
 |---|---|---|
 | payment | application id, candidate, waiver claim | `ApplicationSubmitted` |
-| allocation | submitted_at, district prefs, accessibility, fee settled; capacities | `ApplicationSubmitted/Corrected`, `FeePaid/FeeWaived`, `CentreShiftConfigured`, `CentreCancelled` |
+| allocation | submitted_at, district prefs, accessibility, fee settled; capacities; proximity policy | `ApplicationSubmitted` (`ApplicationCorrected` later), `FeePaid/FeeWaived` (exam fee), `CentreShiftConfigured`, `ProximityPolicyPublished`, `CentreCancelled` (Scenario 3) |
 | admitcard | printable fields, photo key/version; allocation; venue | `ApplicationSubmitted/Corrected`, `CandidatePhotoChanged`, `AllocationChanged`, `CentreShiftConfigured` |
 | scanning | expected roll numbers per shift | `AllocationChanged` |
 | evaluation | sheets + responses; attendance; candidate per roll | `SheetAccepted`, `SheetFlagged`, `AttendanceRecorded`, `AllocationChanged` |

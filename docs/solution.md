@@ -187,7 +187,7 @@ flowchart LR
 Bundling does not weaken the boundaries: inside a bundle each service keeps its own DB role and connection pool,
 its own bucket credentials, its own queues, and its own port; services still talk only through the broker and HTTP.
 Because code uses only the S3 API and connection URLs from env, moving to RDS, S3, Amazon MQ or ElastiCache later is a
-configuration change (operations.md §6). Details, sizing and cost are in [operations.md](operations.md).
+configuration change (operations.md §7). Details, sizing and cost are in [operations.md](operations.md).
 
 ## 4. Service and worker boundaries
 
@@ -240,8 +240,11 @@ Sketch:
 1. `POST /applications` → application commits row + `ApplicationSubmitted.v1` (outbox).
 2. payment creates the ₹500 obligation (or `FeeWaived`). Candidate pays: order `PENDING`; callbacks and status queries
    converge to one `SUCCESS` → ledger `CHARGE` → `FeePaid.v1`.
-3. allocation projects eligible candidates; controller freezes a snapshot and enqueues `allocation.runs`; the worker
-   computes the run, persists it, emits `AllocationChanged.v1` per candidate.
+3. allocation projects eligible candidates (`ApplicationSubmitted` + `FeePaid`/`FeeWaived`) and capacity
+   (`CentreShiftConfigured`, `ProximityPolicyPublished` from catalog). The controller requests a run
+   (`POST /admin/allocation/runs`), which queues `RunAllocation` on `allocation.runs`; the worker freezes and hashes
+   the snapshot, computes the placements, writes them in resumable chunks under the seat-counter checks and marks the
+   run `COMPUTED` (`AllocationRunCompleted.v1`). On approval it emits `AllocationChanged.v1` per seat.
 4. admitcard enqueues `cards.bulk` (or `cards.priority` for reissues); card-worker renders the PDF to
    `cards/{candidateId}/v{n}.pdf`, commits `READY`, emits `AdmitCardReady.v1` → public-read + notification.
 5. Hub uploads a batch; ingest-worker verifies and decodes; `SheetAccepted.v1` carries responses → evaluation.
@@ -378,7 +381,7 @@ Short ADRs. Each: context → decision → consequences.
      audited. A real production deployment sets it to false.
 - **Why not RDS + S3, or ECS.** For a demo they add cost and set-up without changing what is being demonstrated.
   Because storage is S3-API-only and every connection comes from env, they remain a configuration change, not a code
-  change (operations.md §6).
+  change (operations.md §7).
 - **Consequences.** Data durability rests on the EBS volume and its snapshots; the demo has no high availability and
   cannot carry the brief's full load. The load test runs locally and the operations document extrapolates. Killing one
   worker on the demo means restarting the `workers` bundle; the per-worker kill and scale demonstrations
@@ -391,11 +394,17 @@ _TODO — updated as each scenario lands._
 | # | Scenario | Status | Test | Runner |
 |---|---|---|---|---|
 | 1 | Payment timeout, then two success callbacks an hour apart: one charge, PAID once | done | `services/payment/src/payment.int.test.ts` (platform clock, 40 concurrent callbacks), `tests/e2e/scenario1-payment.e2e.test.ts` (whole stack) | — |
-| 2–18 | | not started | | |
+| 2 | Base allocation run: capacity, accessibility first, same result twice, resumable | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
+| 3–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
-_TODO_
+- Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval"), delta
+  runs on cancellation (Scenario 3) and `ApplicationCorrected` changes to preferences are not built yet.
+- A capacity cut below seats already claimed fails the seat checks in allocation's projection and goes to the DLQ;
+  catalog does not yet refuse it up front (it does not know claimed seats).
+- The run holds the whole snapshot in memory: 463 MB peak for 9 lakh candidates locally (heap capped at 512 MB in the
+  768 MB workers budget). Not yet measured on the demo instance.
 
 ## 10. Use of AI
 

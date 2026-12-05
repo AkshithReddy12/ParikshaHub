@@ -346,6 +346,43 @@ describe('event backbone (needs the Postgres and RabbitMQ containers)', () => {
     expect(order).toEqual(ids);
   });
 
+  it('adds many events in one transaction, in order, or none of them', async () => {
+    const seen = new Set<string>();
+    await startConsumer(
+      async (envelope, ctx) => {
+        seen.add((envelope.payload as { seatId: string }).seatId);
+        await takeSeat(envelope, ctx);
+      },
+      'none',
+      50,
+    );
+    const event = (seatId: string) => ({
+      type: 'SeatRequested',
+      schemaVersion: '1.0',
+      aggregate: { type: 'Seat', id: seatId, version: 1 },
+      payload: { seatId },
+    });
+    // 1,050 rows span two multi-row inserts.
+    const ids = Array.from({ length: 1_050 }, (_v, i) => `s-many-${String(i).padStart(4, '0')}`);
+    await expect(
+      database.db.transaction(async (tx) => {
+        await outbox.addMany(tx, ids.slice(0, 10).map(event));
+        throw new Error('rolled back');
+      }),
+    ).rejects.toThrow('rolled back');
+    expect(await database.db.transaction((tx) => outbox.addMany(tx, ids.map(event)))).toBe(1_050);
+    // In the outbox in the order given (the relay publishes in that order, tested above).
+    const { rows } = await database.pool.query<{ id: string }>(
+      `SELECT aggregate_id AS id FROM svc.outbox WHERE aggregate_id LIKE 's-many-%' ORDER BY seq`,
+    );
+    expect(rows.map((r) => r.id)).toEqual(ids);
+    const r = await relay();
+    let published = 0;
+    for (let n = await r.publishBatch(); n > 0; n = await r.publishBatch()) published += n;
+    expect(published).toBe(1_050);
+    await vi.waitFor(() => expect(seen.size).toBe(1_050), { timeout: 30_000 });
+  }, 40_000);
+
   it('applies the first two versions of a new aggregate in order, even when delivered together', async () => {
     // Each handler overwrites the seat with its version and is slow, so concurrent deliveries overlap.
     await startConsumer(
