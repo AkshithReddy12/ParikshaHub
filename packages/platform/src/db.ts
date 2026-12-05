@@ -1,5 +1,6 @@
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import type { Logger } from 'pino';
 
@@ -58,16 +59,18 @@ export function createDatabase<TSchema extends Record<string, unknown> = Record<
 export async function runMigrations<TSchema extends Record<string, unknown>>(
   database: Database<TSchema>,
   migrationsFolder: string,
+  /** Bookkeeping table; the platform's own tables use a separate one so they never clash with the service's. */
+  migrationsTable = '__drizzle_migrations',
 ): Promise<void> {
   const lockClient = await database.pool.connect();
-  const lockKey = `ph:migrate:${database.schema}`;
+  const lockKey = `ph:migrate:${database.schema}:${migrationsTable}`;
   try {
     await lockClient.query('SELECT pg_advisory_lock(hashtext($1))', [lockKey]);
     await database.pool.query(`CREATE SCHEMA IF NOT EXISTS ${database.schema}`);
     await migrate(database.db, {
       migrationsFolder,
       migrationsSchema: database.schema,
-      migrationsTable: '__drizzle_migrations',
+      migrationsTable,
     });
   } finally {
     await lockClient
@@ -75,4 +78,12 @@ export async function runMigrations<TSchema extends Record<string, unknown>>(
       .catch(() => undefined);
     lockClient.release();
   }
+}
+
+/** Creates the platform's shared tables (outbox, inbox, projection_cursor) in the service's schema. Run it first. */
+export function runPlatformMigrations<TSchema extends Record<string, unknown>>(
+  database: Database<TSchema>,
+): Promise<void> {
+  const folder = fileURLToPath(new URL('../drizzle', import.meta.url));
+  return runMigrations(database, folder, '__ph_platform_migrations');
 }

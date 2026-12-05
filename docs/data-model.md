@@ -24,6 +24,9 @@ Contents: [Shared tables](#0-shared-tables-in-every-service) ·
 
 ## 0. Shared tables (in every service)
 
+`outbox`, `inbox` and `projection_cursor` are created by `runPlatformMigrations()` from `packages/platform/drizzle/`
+(bookkeeping table `__ph_platform_migrations`), so services do not redeclare them in their own Drizzle schema.
+
 ```sql
 -- Transactional outbox. Written in the same transaction as the state change. Never pruned during an exam cycle.
 CREATE TABLE outbox (
@@ -37,6 +40,7 @@ CREATE TABLE outbox (
   payload           jsonb       NOT NULL,
   trace_id          text        NOT NULL,
   causation_id      uuid,                            -- event or command that caused this one
+  job_queue         text,                            -- NULL: event to ph.events; else a work queue on ph.jobs
   occurred_at       timestamptz NOT NULL,            -- platform clock
   published_at      timestamptz                      -- set by the relay after broker confirm
 );

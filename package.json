@@ -17,7 +17,8 @@
     "test": "vitest run --project unit",
     "test:watch": "vitest",
     "check": "pnpm format:check && pnpm lint && pnpm build && pnpm typecheck && pnpm test && pnpm test:integration",
-    "test:integration": "vitest run --project integration"
+    "test:integration": "vitest run --project integration",
+    "dlq": "pnpm --filter @ph/platform build && node packages/platform/dist/events/dlq-cli.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

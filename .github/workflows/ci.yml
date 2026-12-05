@@ -30,6 +30,6 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Start Postgres and Redis
-        run: docker compose up -d --wait postgres redis
+      - name: Start Postgres, Redis and RabbitMQ
+        run: docker compose up -d --wait postgres redis rabbitmq
       - run: pnpm test:integration
