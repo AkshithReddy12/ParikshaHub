@@ -116,6 +116,12 @@ export function buildGateway(deps: GatewayDeps): Express {
     (app) => {
       app.use(API, limiter('api', config.RATE_LIMIT_PER_MINUTE));
 
+      // Tokens and credentials must never be cached by a browser or proxy.
+      app.use(`${API}/auth`, (_req, res, next) => {
+        res.set('cache-control', 'no-store');
+        next();
+      });
+
       // Who is calling: from the bearer token, for every API route. Routes decide what to require.
       app.use(API, async (req, _res, next) => {
         const token = bearer(req);

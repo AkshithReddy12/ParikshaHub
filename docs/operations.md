@@ -44,7 +44,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 
 | Variable | Local | Demo instance |
 |---|---|---|
-| `NODE_ENV` | `development` | `development` on the demo, because start-up refuses `production` with `TEST_CONTROL_ENABLED=true`; `production` in real production |
+| `NODE_ENV` | `development` (set in compose; the image defaults to `production`) | `development` on the demo, set explicitly: `production` refuses `TEST_CONTROL_ENABLED=true` and demo logins, both of which the demo needs. `production` in real production |
 | `DATABASE_URL_<SERVICE>` | `postgres://ph_<svc>:…@postgres:5432/ph_<svc>` | same, generated passwords |
 | `DB_SCHEMA_<SERVICE>` | `public` | `public` |
 | `AMQP_URL` | `amqp://ph:…@rabbitmq:5672` | same, generated password |
@@ -61,8 +61,8 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PORT`, `PORT_<COMPONENT>` | per container | `PORT_<COMPONENT>` gives each component of a bundle its own port |
 | `SESSION_TTL_MINUTES` | `60` | `60` |
 | `RATE_LIMIT_PER_MINUTE` / `LOGIN_RATE_LIMIT_PER_MINUTE` | `600` / `10` per client address | same |
-| `TRUST_PROXY` | `false` | `true` (behind Caddy, the client address comes from `X-Forwarded-For`) |
-| `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production` |
+| `TRUST_PROXY` | `false` | `true`: one trusted hop (Caddy), so the client address is the `X-Forwarded-For` entry Caddy appended, never one the client sent. Also refuses the local default `INTERNAL_IDENTITY_SECRET` and `DEMO_PASSWORD`. Only Caddy publishes a port; the gateway is not reachable from outside |
+| `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production`. Changing `DEMO_PASSWORD` and restarting the gateway rotates every demo login |
 | `<SERVICE>_URL`, `SIMULATOR_URL_<NAME>` | `http://<service>:<port>` | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.

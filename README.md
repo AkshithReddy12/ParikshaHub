@@ -34,7 +34,7 @@ own update command.
 `demo.invigilator`, `demo.department`, `demo.hub`.
 
 ```sh
-curl -s -X POST localhost:8080/api/v1/auth/login -H 'content-type: application/json'   -d '{"username":"demo.candidate","password":"parikshahub-demo"}'
+curl -s -X POST localhost:8080/api/v1/auth/login -H 'content-type: application/json' -d '{"username":"demo.candidate","password":"parikshahub-demo"}'
 # → {"token":"…","role":"CANDIDATE","expiresAt":"…"}; send it as Authorization: Bearer <token>
 ```
 

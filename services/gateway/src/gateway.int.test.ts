@@ -24,6 +24,10 @@ import { Sessions } from './sessions.js';
 
 const PASSWORD = 'demo-password-1';
 const SECRET = 'internal-secret-for-tests';
+const DEPLOYED_SECRETS = {
+  INTERNAL_IDENTITY_SECRET: SECRET,
+  DEMO_PASSWORD: 'not-the-local-default',
+};
 const TRACE = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
 
 describe('gateway (needs the Postgres container)', () => {
@@ -136,6 +140,46 @@ describe('gateway (needs the Postgres container)', () => {
     const limited = await login(app, 'HELPDESK');
     expect(limited.headers['retry-after']).toBeDefined();
     expect(limited.json<{ error: { code: string } }>().error.code).toBe('RATE_LIMITED');
+  });
+
+  it('behind the proxy, still limits a client that sends a different X-Forwarded-For each time', async () => {
+    const app = gateway({
+      TRUST_PROXY: 'true',
+      LOGIN_RATE_LIMIT_PER_MINUTE: '3',
+      ...DEPLOYED_SECRETS,
+    });
+    const codes = [];
+    for (let i = 1; i <= 6; i += 1) {
+      // The client forges an entry; Caddy appends the address it really saw, which is the one that counts.
+      const res = await inject(app, {
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        headers: { 'x-forwarded-for': `198.51.100.${i}, 203.0.113.7` },
+        payload: { username: demoUsername('HUB'), password: 'wrong-password' },
+      });
+      codes.push(res.statusCode);
+    }
+    expect(codes).toEqual([401, 401, 401, 429, 429, 429]);
+  });
+
+  it('rotates demo passwords when the gateway restarts with a new DEMO_PASSWORD', async () => {
+    const app = gateway();
+    await seedDemoUsers(database.db, 'rotated-password-2');
+    try {
+      expect((await login(app, 'SUBJECT_EXPERT', PASSWORD)).statusCode).toBe(401);
+      expect((await login(app, 'SUBJECT_EXPERT', 'rotated-password-2')).statusCode).toBe(200);
+    } finally {
+      await seedDemoUsers(database.db, PASSWORD);
+    }
+    expect((await login(app, 'SUBJECT_EXPERT', PASSWORD)).statusCode).toBe(200);
+  });
+
+  it('marks login and logout responses no-store', async () => {
+    const app = gateway();
+    const res = await login(app, 'CANDIDATE');
+    expect(res.headers['cache-control']).toBe('no-store');
+    const failed = await login(app, 'CANDIDATE', 'wrong-password');
+    expect(failed.headers['cache-control']).toBe('no-store');
   });
 
   it('shares rate-limit counters across gateway replicas through Redis', async () => {

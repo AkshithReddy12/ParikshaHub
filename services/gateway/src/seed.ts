@@ -13,7 +13,10 @@ const SCOPES: Partial<Record<Role, Record<string, string>>> = {
   INVIGILATOR: { centreShiftId: 'C001-S1' },
 };
 
-/** Creates one login per role if missing (local and demo deployments only). Idempotent. */
+/**
+ * Creates one login per role (local and demo deployments only). Idempotent; an existing demo login gets the given
+ * password, so changing DEMO_PASSWORD and restarting rotates it.
+ */
 export async function seedDemoUsers(db: GatewayDb, password: string): Promise<void> {
   const passwordHash = await bcrypt.hash(password, 10);
   for (const role of ROLES) {
@@ -27,6 +30,6 @@ export async function seedDemoUsers(db: GatewayDb, password: string): Promise<vo
         candidateId: role === 'CANDIDATE' ? randomUUID() : null,
         ...SCOPES[role],
       })
-      .onConflictDoNothing({ target: appUser.username });
+      .onConflictDoUpdate({ target: appUser.username, set: { passwordHash } });
   }
 }

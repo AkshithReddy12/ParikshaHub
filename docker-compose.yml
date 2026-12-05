@@ -10,6 +10,8 @@ x-healthcheck: &hc
   retries: 20
 
 # Settings every app container shares. Local demo values only, never real secrets.
+# NODE_ENV is development here and on the demo: the image defaults to production, which refuses test control and
+# demo logins. A deployment is marked by TRUST_PROXY=true instead, which refuses these local default secrets.
 x-app-env: &app-env
   NODE_ENV: development
   LOG_LEVEL: ${LOG_LEVEL:-info}
@@ -95,7 +97,7 @@ services:
       ECHO_URL: http://echo:3001
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:8080:8080"]   # this machine only; the demo publishes Caddy alone
     depends_on:
       postgres-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }

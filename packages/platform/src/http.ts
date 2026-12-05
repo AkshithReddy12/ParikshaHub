@@ -53,7 +53,10 @@ declare global {
 export interface HttpAppOptions {
   readonly logger: Logger;
   readonly health?: HealthRegistry;
-  /** Behind the gateway or a proxy: trust X-Forwarded-For for the client address. */
+  /**
+   * Behind exactly one reverse proxy (Caddy on the demo): the client address is the last X-Forwarded-For entry,
+   * the one that proxy appended. Entries a client sends itself come before it and are ignored.
+   */
   readonly trustProxy?: boolean;
 }
 
@@ -92,7 +95,8 @@ export function createHttpApp(options: HttpAppOptions, routes: (app: Express) =>
   const { logger } = options;
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', options.trustProxy ?? false);
+  // One hop, never `true`: trusting every hop would take the client's own leftmost entry as its address.
+  app.set('trust proxy', options.trustProxy ? 1 : false);
 
   app.use((req, res, next) => {
     const trace = continueTrace(req.get('traceparent'));

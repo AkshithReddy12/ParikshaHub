@@ -3,6 +3,10 @@ import { z } from 'zod';
 
 const url = z.url({ protocol: /^https?$/ });
 
+/** The local defaults in docker-compose.yml. A deployment (behind a proxy) must replace both. */
+export const LOCAL_DEMO_PASSWORD = 'parikshahub-demo';
+export const LOCAL_IDENTITY_SECRET = 'local-internal-identity-secret';
+
 export const gatewayEnvSchema = baseEnvSchema
   .and(
     z.object({
@@ -14,7 +18,10 @@ export const gatewayEnvSchema = baseEnvSchema
         .min(1)
         .max(24 * 60)
         .default(60),
-      /** Behind Caddy on the demo: take the client address from X-Forwarded-For. Off locally, where it is spoofable. */
+      /**
+       * Behind Caddy on the demo: the client address is the one Caddy appended to X-Forwarded-For (one trusted hop).
+       * Off locally, where the header is the client's own. Also marks a deployment: local default secrets are refused.
+       */
       TRUST_PROXY: z.stringbool().default(false),
       /** Requests per minute per client address, across the API. */
       RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
@@ -37,6 +44,17 @@ export const gatewayEnvSchema = baseEnvSchema
     path: ['SEED_DEMO_USERS'],
     message: 'must be false when NODE_ENV=production',
   })
+  .refine((env) => !(env.TRUST_PROXY && env.INTERNAL_IDENTITY_SECRET === LOCAL_IDENTITY_SECRET), {
+    path: ['INTERNAL_IDENTITY_SECRET'],
+    message: 'must not be the local default when deployed (TRUST_PROXY=true)',
+  })
+  .refine(
+    (env) => !(env.TRUST_PROXY && env.SEED_DEMO_USERS && env.DEMO_PASSWORD === LOCAL_DEMO_PASSWORD),
+    {
+      path: ['DEMO_PASSWORD'],
+      message: 'must not be the local default when deployed (TRUST_PROXY=true)',
+    },
+  )
   .refine((env) => !env.SEED_DEMO_USERS || env.DEMO_PASSWORD !== undefined, {
     path: ['DEMO_PASSWORD'],
     message: 'is required when SEED_DEMO_USERS=true',
