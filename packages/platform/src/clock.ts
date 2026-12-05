@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import type { Logger } from 'pino';
 import { z } from 'zod';
 
 /** Platform time. Every deadline, window, publish gate and retry timer reads this, never `Date.now()` (ADR-006). */
@@ -115,7 +116,22 @@ export interface RedisClockOptions {
   readonly refreshIntervalMs?: number;
   /** Redis key; only tests change it, so they never move the shared clock. Default `ph:clock`. */
   readonly key?: string;
+  /**
+   * Whether a stored offset or frozen state is honoured and `change()` is allowed. Pass `TEST_CONTROL_ENABLED`: with
+   * it off, the clock is always real time, so a leftover test setting in Redis can never move production time.
+   */
+  readonly allowOverride: boolean;
+  /** Warned when a stored override is ignored. */
+  readonly logger?: Logger;
   readonly wallClock?: () => number;
+}
+
+/** Thrown by `change()` when the test-control API is disabled. */
+export class ClockOverrideDisabledError extends Error {
+  override readonly name = 'ClockOverrideDisabledError';
+  constructor() {
+    super('The platform clock cannot be changed: TEST_CONTROL_ENABLED is false');
+  }
 }
 
 /**
@@ -130,6 +146,9 @@ export class RedisClock implements Clock {
   readonly #refreshIntervalMs: number;
   readonly #key: string;
   readonly #channel: string;
+  readonly #allowOverride: boolean;
+  readonly #logger: Logger | undefined;
+  #warnedIgnored = false;
   #timer: NodeJS.Timeout | undefined;
   readonly #onMessage = (channel: string): void => {
     if (channel === this.#channel) void this.refresh().catch(() => undefined);
@@ -142,6 +161,8 @@ export class RedisClock implements Clock {
     this.#refreshIntervalMs = options.refreshIntervalMs ?? 5000;
     this.#key = options.key ?? CLOCK_KEY;
     this.#channel = `${this.#key}:changed`;
+    this.#allowOverride = options.allowOverride;
+    this.#logger = options.logger;
   }
 
   /** Loads the current state and starts listening for changes. */
@@ -176,11 +197,24 @@ export class RedisClock implements Clock {
 
   /** Re-reads the stored state. */
   async refresh(): Promise<void> {
-    this.#state = parseState(await this.#redis.hgetall(this.#key));
+    const stored = parseState(await this.#redis.hgetall(this.#key));
+    if (this.#allowOverride) {
+      this.#state = stored;
+      return;
+    }
+    this.#state = REAL_CLOCK;
+    if (stored.mode !== 'real' && !this.#warnedIgnored) {
+      this.#warnedIgnored = true;
+      this.#logger?.warn(
+        { key: this.#key, storedMode: stored.mode },
+        'ignoring stored platform clock override because TEST_CONTROL_ENABLED is false',
+      );
+    }
   }
 
   /** Changes the platform clock for every process. Only the test-control API calls this. */
   async change(change: ClockChange): Promise<ClockState> {
+    if (!this.#allowOverride) throw new ClockOverrideDisabledError();
     await this.refresh(); // advance from what is stored, not from a possibly stale cache
     const next = applyClockChange(this.#state, clockChangeSchema.parse(change), this.#wall());
     await this.#redis

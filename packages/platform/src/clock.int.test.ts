@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { Redis } from 'ioredis';
+import type { Logger } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { RedisClock } from './clock.js';
+import { ClockOverrideDisabledError, RedisClock } from './clock.js';
 import { HealthRegistry, redisCheck } from './health.js';
 
 const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://localhost:6379';
@@ -20,8 +21,18 @@ describe('RedisClock (needs the Redis container)', () => {
   let b: RedisClock;
 
   beforeAll(async () => {
-    a = await RedisClock.start({ redis: connect(), subscriber: connect(), key });
-    b = await RedisClock.start({ redis: connect(), subscriber: connect(), key });
+    a = await RedisClock.start({
+      redis: connect(),
+      subscriber: connect(),
+      key,
+      allowOverride: true,
+    });
+    b = await RedisClock.start({
+      redis: connect(),
+      subscriber: connect(),
+      key,
+      allowOverride: true,
+    });
   });
 
   afterAll(async () => {
@@ -50,6 +61,30 @@ describe('RedisClock (needs the Redis container)', () => {
     await a.change({ mode: 'real' });
     await vi.waitFor(() => expect(b.state().mode).toBe('real'));
     expect(Math.abs(b.nowMs() - Date.now())).toBeLessThan(1000);
+  });
+
+  it('ignores a stored override and refuses changes when test control is off', async () => {
+    await a.change({ mode: 'frozen', at: '2030-01-01T00:00:00Z' });
+    const warnings: unknown[] = [];
+    const logger = { warn: (obj: unknown) => warnings.push(obj) } as unknown as Logger;
+    const prod = await RedisClock.start({
+      redis: connect(),
+      subscriber: connect(),
+      key,
+      allowOverride: false,
+      logger,
+    });
+    try {
+      expect(prod.state().mode).toBe('real');
+      expect(Math.abs(prod.nowMs() - Date.now())).toBeLessThan(1000);
+      expect(warnings).toEqual([expect.objectContaining({ storedMode: 'frozen' })]);
+      await expect(prod.change({ mode: 'offset', advanceMs: 1 })).rejects.toThrow(
+        ClockOverrideDisabledError,
+      );
+    } finally {
+      await prod.stop();
+      await a.change({ mode: 'real' });
+    }
   });
 
   it('reports Redis as ready through a health check', async () => {

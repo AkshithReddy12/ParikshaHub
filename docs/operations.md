@@ -44,6 +44,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 
 | Variable | Local | Demo instance |
 |---|---|---|
+| `NODE_ENV` | `development` | `development` on the demo, because start-up refuses `production` with `TEST_CONTROL_ENABLED=true`; `production` in real production |
 | `DATABASE_URL_<SERVICE>` | `postgres://ph_<svc>:…@postgres:5432/ph_<svc>` | same, generated passwords |
 | `DB_SCHEMA_<SERVICE>` | `public` | `public` |
 | `AMQP_URL` | `amqp://ph:…@rabbitmq:5672` | same, generated password |

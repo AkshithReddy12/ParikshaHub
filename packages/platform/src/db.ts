@@ -1,6 +1,7 @@
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import pg from 'pg';
+import type { Logger } from 'pino';
 
 const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -14,6 +15,10 @@ export interface DatabaseOptions<TSchema extends Record<string, unknown>> {
   /** Shown in `pg_stat_activity`, e.g. "payment". */
   readonly applicationName?: string;
   readonly maxConnections?: number;
+  /** How long to wait for a new connection before failing the query. Default 5 s. */
+  readonly connectionTimeoutMs?: number;
+  /** Receives idle-connection errors (for example a Postgres restart) at warn level. */
+  readonly logger?: Logger;
 }
 
 export interface Database<TSchema extends Record<string, unknown>> {
@@ -33,7 +38,13 @@ export function createDatabase<TSchema extends Record<string, unknown> = Record<
     connectionString: options.url,
     max: options.maxConnections ?? 10,
     application_name: options.applicationName,
+    connectionTimeoutMillis: options.connectionTimeoutMs ?? 5000,
     options: `-c search_path=${schema}`,
+  });
+  // An idle connection dropped by the server (restart, failover, pg_terminate_backend) emits 'error' on the pool.
+  // Without a listener Node treats it as unhandled and the process exits; the pool already discards the connection.
+  pool.on('error', (err) => {
+    options.logger?.warn({ err }, 'idle database connection lost; the pool will reconnect');
   });
   const db = drizzle({ client: pool, schema: options.tables ?? ({} as TSchema) });
   return { db, pool, schema, close: () => pool.end() };

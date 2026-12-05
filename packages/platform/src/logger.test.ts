@@ -1,9 +1,10 @@
 import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { createLogger } from './logger.js';
+import { DrizzleQueryError } from 'drizzle-orm/errors';
+import { createLogger, scrub } from './logger.js';
 import { newTrace, runWithTrace } from './trace.js';
 
-function capture() {
+function capture(bindings: Record<string, unknown> = {}) {
   const lines: Record<string, unknown>[] = [];
   const destination = new Writable({
     write(chunk: Buffer, _enc, done) {
@@ -13,7 +14,7 @@ function capture() {
       done();
     },
   });
-  return { lines, logger: createLogger({ service: 'payment', destination }) };
+  return { lines, logger: createLogger({ service: 'payment', destination }).child(bindings) };
 }
 
 describe('createLogger', () => {
@@ -56,5 +57,108 @@ describe('createLogger', () => {
       phone: '[redacted]',
       candidate: { dob: '[redacted]', photoUrl: '[redacted]', id: 'c-1' },
     });
+  });
+
+  it('redacts at any depth and whatever the casing', () => {
+    const { lines, logger } = capture();
+    logger.info(
+      { req: { body: { candidate: { phone: '9876543210', full_name: 'Asha K' } } } },
+      'x',
+    );
+    const line = JSON.stringify(lines[0]);
+    expect(line).not.toContain('9876543210');
+    expect(line).not.toContain('Asha K');
+  });
+
+  it('redacts an ApplicationSubmitted event payload down to its non-personal fields', () => {
+    const { lines, logger } = capture();
+    const event = {
+      type: 'ApplicationSubmitted',
+      payload: {
+        applicationId: 'app-1',
+        examId: 'exam-1',
+        rollNo: '2400001',
+        fullName: 'Asha Kumari',
+        dob: '2001-02-03',
+        gender: 'F',
+        guardianName: 'Ramesh Kumar',
+        mobileEnc: 'enc:abcd',
+        photoIdType: 'AADHAAR',
+        photoIdLast4: '4321',
+        photoKey: 'photos/app-1/v1',
+        signatureKey: 'signatures/app-1/v1',
+        districtPrefs: ['D01', 'D02', 'D03'],
+      },
+    };
+    logger.info({ event }, 'consumed');
+    const line = JSON.stringify(lines[0]);
+    for (const secret of [
+      'Asha',
+      '2001-02-03',
+      'Ramesh',
+      'enc:abcd',
+      '4321',
+      'photos/',
+      'signatures/',
+    ]) {
+      expect(line).not.toContain(secret);
+    }
+    expect(lines[0]).toMatchObject({
+      event: {
+        payload: {
+          applicationId: 'app-1',
+          rollNo: '2400001',
+          districtPrefs: ['D01', 'D02', 'D03'],
+        },
+      },
+    });
+  });
+
+  it('redacts child logger bindings', () => {
+    const { lines, logger } = capture({
+      candidate: { mobile: '9876543210' },
+      applicationId: 'app-1',
+    });
+    logger.info('bound');
+    logger.child({ step: 2 }).child({ phone: '9123456780' }).info('grandchild');
+    expect(JSON.stringify(lines)).not.toMatch(/9876543210|9123456780/);
+    expect(lines[1]).toMatchObject({ step: 2, phone: '[redacted]' });
+    expect(lines[0]).toMatchObject({ applicationId: 'app-1' });
+  });
+
+  it('drops query values from failed-query errors and their database cause', () => {
+    const { lines, logger } = capture();
+    const cause = Object.assign(
+      new Error('duplicate key value violates unique constraint "c_phone"'),
+      {
+        code: '23505',
+        detail: 'Key (phone)=(9876543213) already exists.',
+        constraint: 'c_phone',
+      },
+    );
+    const err = new DrizzleQueryError(
+      'insert into candidate (phone) values ($1)',
+      ['9876543213'],
+      cause,
+    );
+    logger.error({ err }, 'insert failed');
+    const line = JSON.stringify(lines[0]);
+    expect(line).not.toContain('9876543213');
+    expect(lines[0]).toMatchObject({
+      err: {
+        type: 'Error',
+        message: expect.stringContaining('insert into candidate') as unknown,
+        cause: { code: '23505', constraint: 'c_phone' },
+      },
+    });
+  });
+});
+
+describe('scrub', () => {
+  it('handles cycles and leaves the input untouched', () => {
+    const input: Record<string, unknown> = { id: 1, phone: '9876543210' };
+    input.self = input;
+    expect(scrub(input)).toEqual({ id: 1, phone: '[redacted]', self: '[circular]' });
+    expect(input.phone).toBe('9876543210');
   });
 });

@@ -2,8 +2,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Writable } from 'node:stream';
+import { pgTable, text } from 'drizzle-orm/pg-core';
 import { createDatabase, runMigrations } from './db.js';
+import { createLogger } from './logger.js';
 import { postgresCheck, HealthRegistry } from './health.js';
 import { createTestDatabase, type TestDatabase } from './testing.js';
 
@@ -101,6 +104,69 @@ describe('database helper (needs the Postgres container)', () => {
         .register('db', postgresCheck(database.pool))
         .readiness();
       expect(report.status).toBe('ok');
+    } finally {
+      await database.close();
+    }
+  });
+
+  it('keeps working after Postgres drops its connections, and logs a warning', async () => {
+    const lines: string[] = [];
+    const destination = new Writable({
+      write(chunk: Buffer, _enc, done) {
+        lines.push(chunk.toString());
+        done();
+      },
+    });
+    const logger = createLogger({ service: 'test', destination });
+    const database = createDatabase({ url: testDb.url, applicationName: 'ph-survivor', logger });
+    const admin = new pg.Client({ connectionString: testDb.url });
+    await admin.connect();
+    try {
+      await database.pool.query('SELECT 1'); // leaves an idle connection in the pool
+      await admin.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ph-survivor'",
+      );
+      await vi.waitFor(() => expect(lines.join('')).toContain('idle database connection lost'));
+      const { rows } = await database.pool.query<{ ok: number }>('SELECT 1 AS ok');
+      expect(rows).toEqual([{ ok: 1 }]);
+    } finally {
+      await admin.end();
+      await database.close();
+    }
+  });
+
+  it('logs a unique violation without the phone number that caused it', async () => {
+    const candidate = pgTable('candidate', {
+      id: text('id').primaryKey(),
+      phone: text('phone').unique(),
+    });
+    const lines: string[] = [];
+    const destination = new Writable({
+      write(chunk: Buffer, _enc, done) {
+        lines.push(chunk.toString());
+        done();
+      },
+    });
+    const logger = createLogger({ service: 'test', destination });
+    const database = createDatabase({ url: testDb.url, schema: 'pii' });
+    try {
+      await database.pool.query('CREATE SCHEMA pii');
+      await database.pool.query(
+        'CREATE TABLE pii.candidate (id text PRIMARY KEY, phone text UNIQUE)',
+      );
+      await database.db.insert(candidate).values({ id: 'c-1', phone: '9876543213' });
+      const err: unknown = await database.db
+        .insert(candidate)
+        .values({ id: 'c-2', phone: '9876543213' })
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+      expect(String((err as Error).message)).toContain('9876543213'); // Drizzle puts it there...
+      logger.error({ err }, 'insert failed');
+      const line = lines.join('');
+      expect(line).toContain('candidate_phone_key'); // ...the constraint name is kept for debugging
+      expect(line).not.toContain('9876543213'); // ...but the logged line never carries the value
     } finally {
       await database.close();
     }
