@@ -14,17 +14,35 @@ Needs only a container runtime (Docker with Compose v2).
 ```sh
 git clone https://github.com/AkshithReddy12/ParikshaHub.git
 cd ParikshaHub
-docker compose up -d --build
+docker compose up -d --build --wait   # same as `pnpm run up` or `make up`
 ```
 
-At this step the command starts the data stores and broker only:
+It builds one app image, creates any missing service database, starts everything and returns once every container
+reports healthy. `docker compose down` stops it (add `-v` to delete the data). Note `pnpm up` without `run` is pnpm's
+own update command.
 
 | Component | URL (local) |
 |---|---|
+| API gateway (`/api/v1/...`, `/healthz`, `/readyz`) | http://localhost:8080 |
 | PostgreSQL (one database per service) | `localhost:5432` |
 | Redis | `localhost:6379` |
 | RabbitMQ management UI | http://localhost:15672 (`ph` / `ph_local_only`) |
 | SeaweedFS S3 API | http://localhost:8333 |
+
+**Demo logins.** One per role, password `parikshahub-demo` (set `DEMO_PASSWORD` to change it): `demo.candidate`,
+`demo.board_admin`, `demo.controller`, `demo.finance`, `demo.subject_expert`, `demo.evaluator`, `demo.helpdesk`,
+`demo.invigilator`, `demo.department`, `demo.hub`.
+
+```sh
+curl -s -X POST localhost:8080/api/v1/auth/login -H 'content-type: application/json' -d '{"username":"demo.candidate","password":"parikshahub-demo"}'
+# → {"token":"…","role":"CANDIDATE","expiresAt":"…"}; send it as Authorization: Bearer <token>
+```
+
+`POST /api/v1/echo` with `{"message":"hi"}` and then `GET /api/v1/echo/{id}` exercises a sample service end to end:
+the gateway checks the token and forwards a signed identity, the echo service writes the row and an outbox event in
+one transaction, the relay publishes it to RabbitMQ, and the consumer marks the row processed under the same trace ID
+(`X-Trace-Id` on every response). The clock and fault-injection endpoints under `/api/v1/test/` answer only the
+board admin, and exist only when `TEST_CONTROL_ENABLED=true`.
 
 ### Developing
 
@@ -32,8 +50,9 @@ Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; 
 
 ```sh
 pnpm install
-docker compose up -d postgres redis   # integration tests need these
+docker compose up -d --wait postgres redis rabbitmq   # integration tests need these
 pnpm check        # format check, lint, build, typecheck, unit and integration tests: the same steps CI runs
+pnpm run up && pnpm test:e2e   # end-to-end tests against the whole stack on localhost:8080
 ```
 
 Single steps: `pnpm lint`, `pnpm build`, `pnpm typecheck`, `pnpm test` (unit), `pnpm test:integration`, `pnpm format`.
@@ -61,9 +80,11 @@ and [operations.md](docs/operations.md).
 
 ```
 apps/web/            React + Vite UI (candidate, staff, helpdesk)
+apps/runner/         Container entrypoint: starts the components listed in PH_COMPONENTS
 packages/platform/   Shared library: outbox/inbox, broker, clock, tracing, logging, errors
 packages/contracts/  Event and API schemas (zod), shared by producers and consumers
 services/<name>/     One folder per service; its workers are extra entrypoints of the same package
+                     (services/echo is a small sample proving gateway → database → outbox → consumer)
 simulators/<name>/   Payment gateway, SMS, WhatsApp, scanning hub, department endpoint
 tests/               Scenario runner, scenario tests, random-sequence (property) tests
 loadtest/            k6 result-lookup load test

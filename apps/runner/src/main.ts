@@ -1,0 +1,19 @@
+import { createLogger, runComponents, type ComponentStarter } from '@ph/platform';
+
+/** Every component this image can run. Each scenario PR adds its services and workers here. */
+const registry: Record<string, ComponentStarter> = {
+  gateway: async (env) => (await import('@ph/gateway')).start(env),
+  echo: async (env) => (await import('@ph/echo')).start(env),
+};
+
+const logger = createLogger({ service: 'runner' });
+const names = (process.env.PH_COMPONENTS ?? '')
+  .split(',')
+  .map((n) => n.trim())
+  .filter(Boolean);
+
+runComponents(names, registry, logger).catch((err: unknown) => {
+  logger.fatal({ err }, 'failed to start');
+  // Give the async logger a moment to flush, then exit so the container restarts.
+  setTimeout(() => process.exit(1), 200).unref();
+});
