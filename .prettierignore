@@ -1,0 +1,8 @@
+pnpm-lock.yaml
+dist/
+coverage/
+docs/
+infra/
+deploy/
+*.md
+docker-compose.yml
