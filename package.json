@@ -14,12 +14,14 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "vitest run",
+    "test": "vitest run --project unit",
     "test:watch": "vitest",
-    "check": "pnpm format:check && pnpm lint && pnpm build && pnpm typecheck && pnpm test"
+    "check": "pnpm format:check && pnpm lint && pnpm build && pnpm typecheck && pnpm test && pnpm test:integration",
+    "test:integration": "vitest run --project integration"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@ph/platform": "workspace:*",
     "@types/node": "^22.20.7",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",

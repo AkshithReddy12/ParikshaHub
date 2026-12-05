@@ -32,11 +32,12 @@ Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; 
 
 ```sh
 pnpm install
-pnpm check        # format check, lint, build, typecheck and tests: the same steps CI runs
+docker compose up -d postgres redis   # integration tests need these
+pnpm check        # format check, lint, build, typecheck, unit and integration tests: the same steps CI runs
 ```
 
-Single steps: `pnpm lint`, `pnpm build`, `pnpm typecheck`, `pnpm test`, `pnpm format`. Packages build in dependency
-order, so run `pnpm build` before typecheck or tests when one package imports another.
+Single steps: `pnpm lint`, `pnpm build`, `pnpm typecheck`, `pnpm test` (unit), `pnpm test:integration`, `pnpm format`.
+Tests and typechecks read workspace packages from their `src/`, so they never run a stale build.
 
 _To come: scenario runner, load test, scaling a worker, demo logins, live URL, video link._
 

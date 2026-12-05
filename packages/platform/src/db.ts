@@ -1,0 +1,67 @@
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import pg from 'pg';
+
+const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
+
+export interface DatabaseOptions<TSchema extends Record<string, unknown>> {
+  /** The service's own connection URL (its own login role). */
+  readonly url: string;
+  /** Postgres schema the service's tables live in; set as `search_path`. Default `public`. */
+  readonly schema?: string;
+  /** Drizzle table definitions, for typed relational queries. */
+  readonly tables?: TSchema;
+  /** Shown in `pg_stat_activity`, e.g. "payment". */
+  readonly applicationName?: string;
+  readonly maxConnections?: number;
+}
+
+export interface Database<TSchema extends Record<string, unknown>> {
+  readonly db: NodePgDatabase<TSchema>;
+  readonly pool: pg.Pool;
+  readonly schema: string;
+  close(): Promise<void>;
+}
+
+/** One connection pool and Drizzle instance for one service's database (ADR-002, ADR-003). */
+export function createDatabase<TSchema extends Record<string, unknown> = Record<string, never>>(
+  options: DatabaseOptions<TSchema>,
+): Database<TSchema> {
+  const schema = options.schema ?? 'public';
+  if (!IDENTIFIER.test(schema)) throw new Error(`Invalid database schema name: ${schema}`);
+  const pool = new pg.Pool({
+    connectionString: options.url,
+    max: options.maxConnections ?? 10,
+    application_name: options.applicationName,
+    options: `-c search_path=${schema}`,
+  });
+  const db = drizzle({ client: pool, schema: options.tables ?? ({} as TSchema) });
+  return { db, pool, schema, close: () => pool.end() };
+}
+
+/**
+ * Applies the service's SQL migrations from `migrationsFolder`. The bookkeeping table lives in the service's own
+ * schema, so the same files work for one database per service or one schema per service. A Postgres advisory lock
+ * makes replicas that start together take turns instead of racing.
+ */
+export async function runMigrations<TSchema extends Record<string, unknown>>(
+  database: Database<TSchema>,
+  migrationsFolder: string,
+): Promise<void> {
+  const lockClient = await database.pool.connect();
+  const lockKey = `ph:migrate:${database.schema}`;
+  try {
+    await lockClient.query('SELECT pg_advisory_lock(hashtext($1))', [lockKey]);
+    await database.pool.query(`CREATE SCHEMA IF NOT EXISTS ${database.schema}`);
+    await migrate(database.db, {
+      migrationsFolder,
+      migrationsSchema: database.schema,
+      migrationsTable: '__drizzle_migrations',
+    });
+  } finally {
+    await lockClient
+      .query('SELECT pg_advisory_unlock(hashtext($1))', [lockKey])
+      .catch(() => undefined);
+    lockClient.release();
+  }
+}
