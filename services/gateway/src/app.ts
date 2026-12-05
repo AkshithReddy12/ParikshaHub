@@ -64,6 +64,15 @@ const loginBody = z.object({
   username: z.string().min(1).max(100),
   password: z.string().min(1).max(200),
 });
+const registerBody = z.object({
+  username: z
+    .string()
+    .min(4)
+    .max(64)
+    .regex(/^[a-z0-9._-]+$/i, 'letters, digits, dot, dash or underscore')
+    .refine((u) => !u.toLowerCase().startsWith('demo.'), 'demo.* names are reserved'),
+  password: z.string().min(10).max(200),
+});
 const SIMULATORS = ['payment', 'sms', 'whatsapp', 'hub', 'department'] as const;
 const MINUTE = 60_000;
 const UPSTREAM_TIMEOUT_MS = 30_000;
@@ -151,6 +160,23 @@ export function buildGateway(deps: GatewayDeps): Express {
         },
       );
 
+      app.post(
+        `${API}/auth/register`,
+        limiter('register', config.LOGIN_RATE_LIMIT_PER_MINUTE),
+        ...jsonBody,
+        async (req, res) => {
+          const { username, password } = registerBody.parse(req.body);
+          const issued = await sessions.register(username, password);
+          if (!issued) throw new HttpError(409, 'USERNAME_TAKEN', 'That username is taken');
+          logger.info({ role: issued.role }, 'registered');
+          res.status(201).json({
+            token: issued.token,
+            role: issued.role,
+            expiresAt: issued.expiresAt.toISOString(),
+          });
+        },
+      );
+
       app.post(`${API}/auth/logout`, async (req, res) => {
         guard(req, 'authenticated');
         await sessions.logout(bearer(req)!);
@@ -177,7 +203,13 @@ export function buildGateway(deps: GatewayDeps): Express {
           logger.info({ userId: caller.userId, action: 'test.clock', change }, 'audit');
           res.json(c.describe());
         });
-        app.put(`${API}/test/faults/:simulator`, ...jsonBody, async (req, res) => {
+        /** Forwards a control call to a simulator (its /control API is not reachable from outside). */
+        const toSimulator = async (
+          req: Request,
+          method: 'GET' | 'PUT' | 'POST',
+          path: string,
+          action: string,
+        ) => {
           const caller = guard(req, admin)!;
           const simulator = z.enum(SIMULATORS).parse(req.params.simulator);
           const base =
@@ -187,13 +219,13 @@ export function buildGateway(deps: GatewayDeps): Express {
           if (!base) {
             throw new HttpError(503, 'UNAVAILABLE', `The ${simulator} simulator is not running`);
           }
-          const response = await (deps.fetch ?? fetch)(`${base}/control/faults`, {
-            method: 'PUT',
+          const response = await (deps.fetch ?? fetch)(`${base}/control/${path}`, {
+            method,
             headers: {
               'content-type': 'application/json',
               traceparent: formatTraceparent(childSpan(req.trace)),
             },
-            body: JSON.stringify(req.body ?? {}),
+            ...(method === 'GET' ? {} : { body: JSON.stringify(req.body ?? {}) }),
             signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
           });
           if (!response.ok) {
@@ -203,8 +235,21 @@ export function buildGateway(deps: GatewayDeps): Express {
               `${simulator} simulator answered ${response.status}`,
             );
           }
-          logger.info({ userId: caller.userId, action: 'test.faults', simulator }, 'audit');
-          res.json(await response.json());
+          if (method !== 'GET') {
+            logger.info({ userId: caller.userId, action, simulator }, 'audit');
+          }
+          const body: unknown = await response.json();
+          return body;
+        };
+        app.put(`${API}/test/faults/:simulator`, ...jsonBody, async (req, res) => {
+          res.json(await toSimulator(req, 'PUT', 'faults', 'test.faults'));
+        });
+        app.get(`${API}/test/simulators/:simulator/state`, async (req, res) => {
+          res.json(await toSimulator(req, 'GET', 'state', 'test.state'));
+        });
+        app.post(`${API}/test/simulators/:simulator/:action`, ...jsonBody, async (req, res) => {
+          const action = z.enum(['release', 'reset']).parse(req.params.action);
+          res.json(await toSimulator(req, 'POST', action, `test.${action}`));
         });
       }
 

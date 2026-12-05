@@ -390,7 +390,8 @@ _TODO — updated as each scenario lands._
 
 | # | Scenario | Status | Test | Runner |
 |---|---|---|---|---|
-| 1–18 | | not started | | |
+| 1 | Payment timeout, then two success callbacks an hour apart: one charge, PAID once | done | `services/payment/src/payment.int.test.ts` (platform clock, 40 concurrent callbacks), `tests/e2e/scenario1-payment.e2e.test.ts` (whole stack) | — |
+| 2–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 

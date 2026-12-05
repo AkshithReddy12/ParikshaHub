@@ -28,6 +28,7 @@ own update command.
 | Redis | `localhost:6379` |
 | RabbitMQ management UI | http://localhost:15672 (`ph` / `ph_local_only`) |
 | SeaweedFS S3 API | http://localhost:8333 |
+| Payment gateway simulator (checkout page) | http://localhost:8090 |
 
 **Demo logins.** One per role, password `parikshahub-demo` (set `DEMO_PASSWORD` to change it): `demo.candidate`,
 `demo.board_admin`, `demo.controller`, `demo.finance`, `demo.subject_expert`, `demo.evaluator`, `demo.helpdesk`,
@@ -43,6 +44,14 @@ the gateway checks the token and forwards a signed identity, the echo service wr
 one transaction, the relay publishes it to RabbitMQ, and the consumer marks the row processed under the same trace ID
 (`X-Trace-Id` on every response). The clock and fault-injection endpoints under `/api/v1/test/` answer only the
 board admin, and exist only when `TEST_CONTROL_ENABLED=true`.
+
+**Applying and paying (Scenario 1).** `POST /api/v1/auth/register` creates a candidate account. The candidate asks
+`POST /api/v1/me/uploads` for presigned URLs and PUTs the photo, signature and documents straight to object storage,
+attaches documents with `POST /api/v1/me/documents`, and submits with `POST /api/v1/me/application`. Payment then
+shows ₹500 due at `GET /api/v1/me/fees`; `POST /api/v1/me/fees/{id}/orders` returns the simulator's checkout URL.
+`PUT /api/v1/test/faults/payment` makes the simulator time out or send duplicate callbacks, held until
+`POST /api/v1/test/simulators/payment/release`; with `PUT /api/v1/test/clock` in between, the second callback arrives an
+hour later. `tests/e2e/scenario1-payment.e2e.test.ts` runs exactly this.
 
 ### Developing
 

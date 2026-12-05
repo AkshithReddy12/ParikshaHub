@@ -19,6 +19,8 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379
   AMQP_URL: amqp://${RABBITMQ_DEFAULT_USER:-ph}:${RABBITMQ_DEFAULT_PASS:-ph_local_only}@rabbitmq:5672
   INTERNAL_IDENTITY_SECRET: ${INTERNAL_IDENTITY_SECRET:-local-internal-identity-secret}
+  # HMAC secret the payment gateway (simulator) signs callbacks with.
+  GATEWAY_SIM_SECRET: ${GATEWAY_SIM_SECRET:-local-payment-sim-secret}
 
 x-app: &app
   build: .
@@ -74,6 +76,17 @@ services:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
 
+  # Creates the buckets in data-model.md §13 that do not exist yet (idempotent; see the script).
+  objectstore-init:
+    image: chrislusf/seaweedfs:4.56
+    entrypoint: ["sh", "/init/create-buckets.sh"]
+    environment:
+      SEAWEED_MASTER: objectstore:9333
+    volumes:
+      - ./infra/seaweedfs/create-buckets.sh:/init/create-buckets.sh:ro
+    depends_on:
+      objectstore: { condition: service_healthy }
+
   # Creates any service database the volume does not have yet (idempotent; see the script).
   postgres-init:
     image: postgres:17-alpine
@@ -95,6 +108,9 @@ services:
       PORT: 8080
       DATABASE_URL_GATEWAY: postgres://ph_gateway:ph_gateway_local_only@postgres:5432/ph_gateway
       ECHO_URL: http://echo:3001
+      APPLICATION_URL: http://application:3002
+      PAYMENT_URL: http://payment:3003
+      SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
     ports: ["127.0.0.1:8080:8080"]   # this machine only; the demo publishes Caddy alone
@@ -120,6 +136,76 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3001/readyz || exit 1"]
+
+  application:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: application
+      PORT: 3002
+      DATABASE_URL_APPLICATION: postgres://ph_application:ph_application_local_only@postgres:5432/ph_application
+      SEED_DEMO_EXAM: "true"
+      # 32-byte keys, local demo values only. The mobile key is shared with notification (events.md mobileEnc).
+      MOBILE_ENCRYPTION_KEY: ${MOBILE_ENCRYPTION_KEY:-6c6f63616c2d6d6f62696c652d6b65792d6e6f742d666f722d70726f64756374}
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:-6c6f63616c2d6669656c642d6b65792d2d6e6f742d666f722d70726f64756374}
+      S3_ENDPOINT: http://objectstore:8333
+      # Presigned upload URLs are signed for the address the browser uses.
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:8333}
+      S3_ACCESS_KEY: ph_application_local
+      S3_SECRET_KEY: ph_application_local_secret
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      objectstore-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3002/readyz || exit 1"]
+
+  payment:
+    <<: *app
+    environment: &payment-env
+      <<: *app-env
+      PH_COMPONENTS: payment
+      PORT: 3003
+      DATABASE_URL_PAYMENT: postgres://ph_payment:ph_payment_local_only@postgres:5432/ph_payment
+      PAYMENT_GATEWAY_URL: http://sim-payment-gateway:8090
+      PAYMENT_GATEWAY_PUBLIC_URL: ${PAYMENT_GATEWAY_PUBLIC_URL:-http://localhost:8090}
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3003/readyz || exit 1"]
+
+  # Status queries after a timeout and refunds of duplicate charges (queues payment.reconcile, refund.reconcile).
+  payment-reconciler:
+    <<: *app
+    environment:
+      <<: *payment-env
+      PH_COMPONENTS: payment-reconciler
+      PORT: 3004
+    depends_on:
+      payment: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3004/readyz || exit 1"]
+
+  # Stand-in payment gateway with fault switches (PUT /api/v1/test/faults/payment). The candidate's browser opens its
+  # checkout page, so it is published on this machine.
+  sim-payment-gateway:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: sim-payment-gateway
+      PORT: 8090
+      PAYMENT_CALLBACK_URL: http://gateway:8080/api/v1/callbacks/payment
+      SIM_TIMEOUT_MS: ${SIM_TIMEOUT_MS:-5000}
+    ports: ["127.0.0.1:8090:8090"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8090/healthz || exit 1"]
 
 volumes:
   pgdata:

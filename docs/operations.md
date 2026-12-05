@@ -64,6 +64,15 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `TRUST_PROXY` | `false` | `true`: one trusted hop (Caddy), so the client address is the `X-Forwarded-For` entry Caddy appended, never one the client sent. Also refuses the local default `INTERNAL_IDENTITY_SECRET` and `DEMO_PASSWORD`. Only Caddy publishes a port; the gateway is not reachable from outside |
 | `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production`. Changing `DEMO_PASSWORD` and restarting the gateway rotates every demo login |
 | `<SERVICE>_URL`, `SIMULATOR_URL_<NAME>` | `http://<service>:<port>` | same |
+| `S3_BUCKET_APPLICATION` | `ph-application` (buckets created by the `objectstore-init` container) | same |
+| `MOBILE_ENCRYPTION_KEY` / `FIELD_ENCRYPTION_KEY` | 32-byte demo keys (64 hex characters) in compose | generated per deploy. The mobile key is shared with notification (events.md `mobileEnc`); the field key (government ID numbers) stays in application |
+| `EXAM_ID` / `SEED_DEMO_EXAM` | `EXAM-2026` / `true` (window 1 Nov 2026 to 15 Jan 2027 23:59:59 IST, corrections to 25 Jan) | same |
+| `GATEWAY_SIM_SECRET` | demo value | generated per deploy; HMAC key of payment callbacks (shared by payment and the gateway simulator) |
+| `PAYMENT_GATEWAY_URL` / `PAYMENT_GATEWAY_PUBLIC_URL` | `http://sim-payment-gateway:8090` / `http://localhost:8090` | same / `https://<host>/sim/payment` |
+| `PAYMENT_CALLBACK_URL` (simulator) | `http://gateway:8080/api/v1/callbacks/payment` | same |
+| `EXAM_FEE_PAISE` / `FEE_WAIVER_CATEGORIES` | `50000` / `SC,ST` | same |
+| `ORDER_TTL_MINUTES` / `STATUS_CHECK_AFTER_SECONDS` / `LATE_CHECK_AFTER_MINUTES` | `30` / `120` / `120` (platform clock) | same |
+| `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
 

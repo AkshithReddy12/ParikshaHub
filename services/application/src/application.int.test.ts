@@ -1,0 +1,297 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  FieldCipher,
+  ManualClock,
+  createDatabase,
+  createLogger,
+  runMigrations,
+  runPlatformMigrations,
+  signIdentity,
+  type Database,
+} from '@ph/platform';
+import { Outbox, outbox, type Envelope } from '@ph/platform/events';
+import { closeInjected, createTestDatabase, inject, type TestDatabase } from '@ph/platform/testing';
+import { and, eq, sql } from 'drizzle-orm';
+import type { Express } from 'express';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { applyFeeStatus, buildApplication } from './app.js';
+import { application, tables } from './schema.js';
+import { seedDemoExam } from './seed.js';
+import { S3Store } from './storage.js';
+
+const SECRET = 'internal-secret-for-tests';
+const EXAM = `EXAM-TEST-${randomUUID().slice(0, 8)}`;
+const mobileCipher = new FieldCipher('11'.repeat(32));
+const idCipher = new FieldCipher('22'.repeat(32));
+
+const png = (seed: string) =>
+  Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from(`png ${seed}`),
+  ]);
+const pdf = (seed: string) => Buffer.from(`%PDF-1.4\n% ${seed}\n%%EOF\n`);
+const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+
+describe('application (needs the Postgres and object store containers)', () => {
+  let testDb: TestDatabase;
+  let database: Database<typeof tables>;
+  let app: Express;
+  const clock = new ManualClock('2026-12-05T10:00:00Z');
+
+  const candidate = () =>
+    signIdentity({ userId: randomUUID(), role: 'CANDIDATE', candidateId: randomUUID() }, SECRET);
+
+  /** Asks for an upload slot and PUTs the bytes to object storage like the browser does. */
+  async function upload(
+    headers: Record<string, string>,
+    purpose: 'PHOTO' | 'SIGNATURE' | 'DOCUMENT',
+    body: Buffer,
+    contentType: string,
+    docType?: string,
+    declared: Buffer = body,
+  ) {
+    const slot = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: { purpose, docType, contentType, bytes: declared.length, sha256: sha(declared) },
+    });
+    expect(slot.statusCode).toBe(201);
+    const { uploadId, url } = slot.json<{ uploadId: string; url: string }>();
+    const put = await fetch(url, { method: 'PUT', headers: { 'content-type': contentType }, body });
+    expect(put.status).toBe(200);
+    return uploadId;
+  }
+
+  const form = (photoUploadId: string, signatureUploadId: string, extra: object = {}) => ({
+    fullName: 'Asha Rao',
+    dob: '2001-04-12',
+    gender: 'FEMALE',
+    guardianName: 'Ravi Rao',
+    mobile: '9876543210',
+    photoIdType: 'AADHAAR',
+    photoIdNumber: '123412341234',
+    category: 'GEN',
+    districtPrefs: ['D01', 'D02', 'D03'],
+    postPrefs: ['P01'],
+    whatsappCapable: true,
+    photoUploadId,
+    signatureUploadId,
+    ...extra,
+  });
+
+  const submit = (headers: Record<string, string>, body: object, key = randomUUID()) =>
+    inject(app, {
+      method: 'POST',
+      url: '/me/application',
+      headers: { ...headers, 'idempotency-key': key },
+      payload: body,
+    });
+
+  /** Photo, signature and the two always-required documents. */
+  async function readyCandidate() {
+    const headers = candidate();
+    const seed = randomUUID();
+    const photo = await upload(headers, 'PHOTO', png(`photo ${seed}`), 'image/png');
+    const signature = await upload(headers, 'SIGNATURE', png(`sig ${seed}`), 'image/png');
+    for (const docType of ['MARKS_10TH', 'PHOTO_ID']) {
+      const uploadId = await upload(
+        headers,
+        'DOCUMENT',
+        pdf(`${docType} ${seed}`),
+        'application/pdf',
+        docType,
+      );
+      const attached = await inject(app, {
+        method: 'POST',
+        url: '/me/documents',
+        headers,
+        payload: { docType, uploadId },
+      });
+      expect(attached.statusCode).toBe(201);
+    }
+    return { headers, photo, signature };
+  }
+
+  beforeAll(async () => {
+    testDb = await createTestDatabase();
+    database = createDatabase({ url: testDb.url, tables });
+    await runPlatformMigrations(database);
+    await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
+    await seedDemoExam(database.db, EXAM);
+    app = buildApplication({
+      db: database.db,
+      clock,
+      logger: createLogger({ service: 'application-test', level: 'silent' }),
+      identitySecret: SECRET,
+      outbox: new Outbox({ producer: 'application', clock }),
+      store: new S3Store({
+        endpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
+        publicEndpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
+        region: 'us-east-1',
+        forcePathStyle: true,
+        accessKeyId: process.env.S3_ACCESS_KEY ?? 'ph_application_local',
+        secretAccessKey: process.env.S3_SECRET_KEY ?? 'ph_application_local_secret',
+        bucket: process.env.S3_BUCKET_APPLICATION ?? 'ph-application',
+      }),
+      mobileCipher,
+      idCipher,
+      examId: EXAM,
+    });
+  });
+
+  afterAll(async () => {
+    await closeInjected(app);
+    await database?.close();
+    await testDb?.drop();
+  });
+
+  it('submits once with verified uploads: roll number, encrypted PII, one ApplicationSubmitted', async () => {
+    const { headers, photo, signature } = await readyCandidate();
+    const key = randomUUID();
+    const first = await submit(headers, form(photo, signature), key);
+    expect(first.statusCode).toBe(201);
+    const body = first.json<{
+      applicationId: string;
+      rollNo: string;
+      mobileMasked: string;
+      feeStatus: string;
+    }>();
+    expect(body.rollNo).toMatch(/^R\d{8}$/);
+    expect(body.mobileMasked).toMatch(/3210$/);
+    expect(body.mobileMasked).not.toContain('98765');
+    expect(body.feeStatus).toBe('DUE');
+
+    // Same key: same answer. New key: refused, still one application and one event.
+    const replay = await submit(headers, form(photo, signature), key);
+    expect(replay.json()).toEqual(body);
+    expect((await submit(headers, form(photo, signature))).json()).toMatchObject({
+      error: { code: 'ALREADY_SUBMITTED' },
+    });
+
+    const events = await database.db
+      .select()
+      .from(outbox)
+      .where(
+        and(
+          eq(outbox.eventType, 'ApplicationSubmitted'),
+          eq(outbox.aggregateId, body.applicationId),
+        ),
+      );
+    expect(events).toHaveLength(1);
+    const payload = events[0]!.payload as { mobileEnc: string; photoKey: string; rollNo: string };
+    expect(mobileCipher.decrypt(Buffer.from(payload.mobileEnc, 'base64'))).toBe('9876543210');
+    expect(payload.photoKey).toBe(`photos/${body.applicationId}/v1.png`);
+    expect(JSON.stringify(payload)).not.toContain('123412341234');
+
+    const [row] = await database.db
+      .select()
+      .from(application)
+      .where(eq(application.id, body.applicationId));
+    expect(idCipher.decrypt(row!.photoIdEnc)).toBe('123412341234');
+    expect(row!.photoIdEnc.toString('latin1')).not.toContain('123412341234');
+    // submitted_at cannot be rewritten.
+    const rewrite = await database.db
+      .execute(sql`UPDATE application SET submitted_at = now() WHERE id = ${body.applicationId}`)
+      .then(
+        () => 'allowed',
+        () => 'refused',
+      );
+    expect(rewrite).toBe('refused');
+
+    // FeePaid from payment marks it paid.
+    await database.db.transaction((tx) =>
+      applyFeeStatus('PAID')(
+        { payload: { sourceId: body.applicationId, kind: 'EXAM_FEE' } } as unknown as Envelope,
+        {
+          tx,
+          attempt: 1,
+          gap: false,
+        },
+      ),
+    );
+    expect((await inject(app, { url: '/me/application', headers })).json()).toMatchObject({
+      feeStatus: 'PAID',
+    });
+  });
+
+  it('refuses a photo whose stored bytes are not what was declared, or not really an image', async () => {
+    const { headers, signature } = await readyCandidate();
+    const declared = png('declared');
+    // Same length, different bytes.
+    const swapped = Buffer.from(declared);
+    swapped[swapped.length - 1] = swapped[swapped.length - 1]! ^ 0xff;
+    const photo = await upload(headers, 'PHOTO', swapped, 'image/png', undefined, declared);
+    const res = await submit(headers, form(photo, signature));
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toMatchObject({ error: { code: 'UPLOAD_NOT_VERIFIED' } });
+
+    // A PDF declared (and hashed) as a PNG.
+    const fake = pdf('not an image');
+    const sniffed = await upload(headers, 'PHOTO', fake, 'image/png');
+    expect((await submit(headers, form(sniffed, signature))).json()).toMatchObject({
+      error: { code: 'UPLOAD_NOT_VERIFIED' },
+    });
+
+    // A slot never PUT to.
+    const empty = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: {
+        purpose: 'PHOTO',
+        contentType: 'image/png',
+        bytes: 20,
+        sha256: sha(png('never sent')),
+      },
+    });
+    const missing = await submit(
+      headers,
+      form(empty.json<{ uploadId: string }>().uploadId, signature),
+    );
+    expect(missing.json()).toMatchObject({ error: { code: 'UPLOAD_NOT_VERIFIED' } });
+  });
+
+  it('asks for the caste certificate when a reserved category is claimed, and hides uploads from others', async () => {
+    const { headers, photo, signature } = await readyCandidate();
+    const res = await submit(
+      headers,
+      form(photo, signature, { category: 'SC', feeWaiverClaimed: true }),
+    );
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toMatchObject({ error: { code: 'DOCUMENTS_MISSING' } });
+    expect(JSON.stringify(res.json())).toContain('CASTE');
+
+    // Another candidate cannot submit with these upload ids.
+    const other = await submit(candidate(), form(photo, signature));
+    expect(other.statusCode).toBe(422);
+    expect(other.json()).toMatchObject({ error: { code: 'UPLOAD_NOT_FOUND' } });
+
+    const caste = await upload(
+      headers,
+      'DOCUMENT',
+      pdf(`caste ${randomUUID()}`),
+      'application/pdf',
+      'CASTE',
+    );
+    await inject(app, {
+      method: 'POST',
+      url: '/me/documents',
+      headers,
+      payload: { docType: 'CASTE', uploadId: caste },
+    });
+    expect(
+      (await submit(headers, form(photo, signature, { category: 'SC', feeWaiverClaimed: true })))
+        .statusCode,
+    ).toBe(201);
+  });
+
+  it('closes on the platform clock after the deadline', async () => {
+    const { headers, photo, signature } = await readyCandidate();
+    clock.set('2027-01-15T18:30:00Z'); // 16 Jan 00:00 IST, just after 15 Jan 23:59:59 IST
+    const res = await submit(headers, form(photo, signature));
+    expect(res.statusCode).toBe(423);
+    expect(res.json()).toMatchObject({ error: { code: 'WINDOW_CLOSED' } });
+  });
+});

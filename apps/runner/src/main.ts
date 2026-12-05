@@ -4,6 +4,10 @@ import { createLogger, runComponents, type ComponentStarter } from '@ph/platform
 const registry: Record<string, ComponentStarter> = {
   gateway: async (env) => (await import('@ph/gateway')).start(env),
   echo: async (env) => (await import('@ph/echo')).start(env),
+  application: async (env) => (await import('@ph/application')).start(env),
+  payment: async (env) => (await import('@ph/payment')).start(env),
+  'payment-reconciler': async (env) => (await import('@ph/payment')).startReconciler(env),
+  'sim-payment-gateway': async (env) => (await import('@ph/sim-payment-gateway')).start(env),
 };
 
 const logger = createLogger({ service: 'runner' });

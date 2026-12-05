@@ -1,0 +1,30 @@
+{
+  "name": "@ph/sim-payment-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Payment gateway simulator with fault switches (timeouts, duplicate and delayed callbacks)",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@ph/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ph/platform": "workspace:*",
+    "express": "^5.3.0",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6"
+  }
+}

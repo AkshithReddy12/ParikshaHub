@@ -29,6 +29,8 @@ export const gatewayEnvSchema = baseEnvSchema
       LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(10),
       /** Upstream services. */
       ECHO_URL: url.optional(),
+      APPLICATION_URL: url.optional(),
+      PAYMENT_URL: url.optional(),
       /** Simulator control APIs, for PUT /test/faults/{simulator}. */
       SIMULATOR_URL_PAYMENT: url.optional(),
       SIMULATOR_URL_SMS: url.optional(),

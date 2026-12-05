@@ -42,24 +42,27 @@ paths:
   /auth/register:
     post:
       tags: [Auth]
-      summary: Register a candidate account
+      summary: Register a candidate account, and log in
+      description: |
+        No Idempotency-Key: the username is the natural key (a repeat answers 409 USERNAME_TAKEN), and a replay store
+        would have to keep a hash of a body that contains the password. The mobile number is given with the
+        application (ApplicationInput.mobile), where it is encrypted. Rate limited per IP.
       security: []
-      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [username, password, mobile]
+              required: [username, password]
               properties:
-                username: { type: string, minLength: 4 }
+                username: { type: string, minLength: 4, maxLength: 64, pattern: '^[a-z0-9._-]+$', description: 'Must not start with "demo."' }
                 password: { type: string, minLength: 10 }
-                mobile: { type: string, pattern: '^[6-9][0-9]{9}$' }
       responses:
-        '201': { description: 'Created', content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
-        '409': { $ref: '#/components/responses/Conflict' }
-        default: { $ref: '#/components/responses/Error' }
+        '201': { description: 'Created and logged in', content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '409': { description: 'USERNAME_TAKEN', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
   /auth/login:
     post:
       tags: [Auth]
@@ -97,7 +100,11 @@ paths:
     post:
       tags: [Candidate]
       summary: Create and submit my application (before the initial deadline)
-      description: Refused after the deadline (platform clock at commit time) or when a required document is missing.
+      description: |
+        Refused after the deadline (platform clock at commit time, 423 WINDOW_CLOSED), when the photo or signature
+        upload is missing, of another size or checksum, or not really an image (422 UPLOAD_NOT_VERIFIED), when a
+        required document is missing (422 DOCUMENTS_MISSING, listed in `details`), and when already submitted
+        (409 ALREADY_SUBMITTED). Emits ApplicationSubmitted; payment then creates the fee obligation.
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
         required: true
@@ -153,7 +160,10 @@ paths:
     post:
       tags: [Documents]
       summary: Get a presigned upload URL (photo, signature or document)
-      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      description: |
+        The URL accepts one PUT of exactly `bytes` bytes with this `contentType` (both are signed), for 15 minutes.
+        No Idempotency-Key needed: the same sha256 returns the same slot.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKeyOptional' }]
       requestBody:
         required: true
         content:
@@ -190,7 +200,8 @@ paths:
     post:
       tags: [Documents]
       summary: Attach an uploaded file as a document (new version; same checksum is a no-op)
-      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      description: The upload is verified first (present, same size and checksum, magic bytes match the type).
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKeyOptional' }]
       requestBody:
         required: true
         content:
@@ -220,7 +231,10 @@ paths:
     post:
       tags: [Payment]
       summary: Start a payment order
-      description: Refused with 409 while another order for the same obligation is open (D-10). Returns the gateway redirect.
+      description: |
+        Refused with 409 ORDER_ALREADY_OPEN while another order for the same obligation is open (D-10), and 409
+        NOT_DUE once it is paid or waived. Returns the gateway redirect; the order starts PENDING. A status query is
+        scheduled for 2 minutes later on the platform clock in case no callback comes.
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
         - { name: obligationId, in: path, required: true, schema: { type: string } }
@@ -969,6 +983,10 @@ paths:
     post:
       tags: [Simulator callbacks]
       summary: Payment gateway callback (HMAC-verified, stored raw, processed once per gateway event id)
+      description: |
+        Signature over the raw body with `X-Timestamp` (±5 minutes). A bad or missing signature is answered 401 and
+        not stored. Every signed report is answered 200 with what it did: CHARGED, DUPLICATE_CHARGE (refunded
+        automatically, once), FAILED, NO_CHANGE (late or repeated), ALREADY_PROCESSED, UNKNOWN_ORDER, AMOUNT_MISMATCH.
       security: [{ webhookSignature: [] }]
       requestBody:
         required: true
@@ -984,8 +1002,16 @@ paths:
                 status: { type: string, enum: [SUCCESS, FAILED] }
                 amountPaise: { type: integer }
       responses:
-        '200': { description: 'Recorded (also for duplicates and late callbacks)' }
-        '401': { description: 'Bad signature' }
+        '200':
+          description: Recorded (also for duplicates and late callbacks)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received: { type: boolean }
+                  outcome: { type: string, enum: [CHARGED, DUPLICATE_CHARGE, FAILED, NO_CHANGE, ALREADY_PROCESSED, UNKNOWN_ORDER, AMOUNT_MISMATCH] }
+        '401': { description: 'BAD_SIGNATURE' }
   /callbacks/sms/receipts:
     post:
       tags: [Simulator callbacks]
@@ -1034,6 +1060,30 @@ paths:
         content: { application/json: { schema: { type: object, additionalProperties: true } } }
       responses:
         '200': { description: 'Faults applied' }
+  /test/simulators/{simulator}/{action}:
+    post:
+      tags: [Test control]
+      summary: Run a simulator control action (proxied)
+      description: |
+        `release` delivers held callbacks (body `{ count? }`; all when omitted), to deliver them late after moving the
+        platform clock. `reset` clears faults and the simulator's state. Payment simulator faults: `timeout`,
+        `statusQueryTimeout`, `holdCallbacks`, `duplicateCallbacks` (extra reports, new event ids), `repeatCallbacks`
+        (same event id again), `outcome` (SUCCESS | FAILED).
+      parameters:
+        - { name: simulator, in: path, required: true, schema: { type: string, enum: [payment, sms, whatsapp, hub, department] } }
+        - { name: action, in: path, required: true, schema: { type: string, enum: [release, reset] } }
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { count: { type: integer, minimum: 1 } } } } }
+      responses:
+        '200': { description: 'Done (payment release: `{ released, held }`)' }
+        '503': { description: 'Simulator not running' }
+  /test/simulators/{simulator}/state:
+    get:
+      tags: [Test control]
+      summary: A simulator's faults and counters (payment - orders, held, delivered, refunds)
+      parameters: [{ name: simulator, in: path, required: true, schema: { type: string, enum: [payment, sms, whatsapp, hub, department] } }]
+      responses:
+        '200': { description: 'OK' }
   /test/invariants:
     get:
       tags: [Test control]
@@ -1074,6 +1124,12 @@ components:
       name: Idempotency-Key
       in: header
       required: true
+      schema: { type: string, maxLength: 128 }
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Accepted but not needed; the request's natural key (the file's sha256) already makes a repeat harmless.
       schema: { type: string, maxLength: 128 }
     IfMatch:
       name: If-Match
@@ -1136,15 +1192,16 @@ components:
         expiresAt: { type: string, format: date-time }
     ApplicationInput:
       type: object
-      required: [fullName, dob, gender, guardianName, photoIdType, photoIdNumber, category, districtPrefs, postPrefs, photoUploadId, signatureUploadId, whatsappCapable]
+      required: [fullName, dob, gender, guardianName, mobile, photoIdType, photoIdNumber, category, districtPrefs, postPrefs, photoUploadId, signatureUploadId, whatsappCapable]
       properties:
         fullName: { type: string }
         dob: { type: string, format: date }
-        gender: { type: string }
+        gender: { type: string, enum: [FEMALE, MALE, OTHER] }
         guardianName: { type: string }
+        mobile: { type: string, pattern: '^[6-9][0-9]{9}$', writeOnly: true, description: Encrypted at rest; shown masked }
         photoIdType: { type: string, enum: [AADHAAR, VOTER_ID, PAN, PASSPORT, DRIVING_LICENCE] }
-        photoIdNumber: { type: string, writeOnly: true }
-        category: { type: string }
+        photoIdNumber: { type: string, pattern: '^[A-Za-z0-9]{6,20}$', writeOnly: true }
+        category: { type: string, enum: [GEN, OBC, EWS, SC, ST] }
         feeWaiverClaimed: { type: boolean }
         districtPrefs: { type: array, minItems: 3, maxItems: 3, items: { type: string } }
         postPrefs: { type: array, minItems: 1, maxItems: 5, items: { type: string } }
@@ -1206,6 +1263,7 @@ components:
       properties:
         obligationId: { type: string }
         kind: { type: string, enum: [EXAM_FEE, OBJECTION_FEE] }
+        sourceId: { type: string, description: Application id or objection id }
         amountPaise: { type: integer }
         status: { type: string, enum: [DUE, PAID, WAIVED, CANCELLED] }
         openOrderId: { type: [string, 'null'] }

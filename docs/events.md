@@ -77,8 +77,8 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | `notify.whatsapp` | notification | whatsapp-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.whatsapp.dlq` | Token bucket in Redis |
 | `notify.sms` | notification | sms-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.sms.dlq` | 100/s shared token bucket |
 | `department.delivery` | notification | department-deliverer | `DeliverRevision` | 5 | platform-clock schedule: 1 m, 5 m, 15 m, 1 h, then hourly to 72 h | `department.delivery.dlq` | Persistent pending state in DB |
-| `payment.reconcile` | payment (scheduler) | payment-reconciler | `QueryOrderStatus` | 10 | platform-clock schedule | `payment.reconcile.dlq` | Pending > 2 min; failed once more after 2 h |
-| `refund.reconcile` | payment (scheduler) | payment-reconciler | `QueryRefundStatus` / `SendRefund` | 10 | platform-clock schedule | `refund.reconcile.dlq` | |
+| `payment.reconcile` | payment (scheduler) | payment-reconciler | `QueryOrderStatus` | 10 | platform-clock schedule | `payment.reconcile.dlq` | First query 2 min after the order (`STATUS_CHECK_AFTER_SECONDS`), then backing off until the gateway answers or the order expires; a failed order is asked once more after 2 h (`LATE_CHECK_AFTER_MINUTES`) |
+| `refund.reconcile` | payment (outbox, with the duplicate charge) | payment-reconciler | `SendRefund` | 10 | 5 s, 30 s, 5 min | `refund.reconcile.dlq` | Gateway refund id = refund id, so a retried call refunds once |
 
 Every DLQ has a depth alert and a command to inspect and replay it: `pnpm dlq list <queue>` and
 `pnpm dlq replay <queue> [--id <messageId>]`. Replay sends the message back to `<queue>` with its retry count reset,
@@ -238,8 +238,8 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 | `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | chunk status; unique mark per (sheet, key version) |
 | `SendNotification` | `notify.whatsapp` / `notify.sms` | `channelDeliveryId` | unique row; `SENDING` before call; vendor idempotency key = row id |
 | `DeliverRevision` | `department.delivery` | `deliveryId` | delivery id header; department dedups |
-| `QueryOrderStatus` | `payment.reconcile` | `orderId, attempt` | gateway event id |
-| `SendRefund` / `QueryRefundStatus` | `refund.reconcile` | `refundId` | unique refund per source |
+| `QueryOrderStatus` | `payment.reconcile` | `orderId, attempt` (1, 2, … or `'late'`) | scheduled-job dedup key `reconcile:order:{id}:{attempt}`; answers recorded as gateway event `query:{orderId}:{status}` |
+| `SendRefund` | `refund.reconcile` | `refundId` | unique refund per source; `CONFIRMED` refund → ack and skip; one `REFUND` ledger row per refund |
 
 ## 8. Department notifications and verification
 
