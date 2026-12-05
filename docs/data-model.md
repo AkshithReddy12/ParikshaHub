@@ -1,8 +1,7 @@
 # ParikshaHub — Data Model
 
-Each service owns one PostgreSQL namespace (ADR-002): its own database locally, its own schema on the shared RDS
-instance in the AWS demo, always reached through its own login role. Table names below are unqualified; each service
-sets `search_path` to its `DB_SCHEMA`. The DDL below is the **design contract**; the Drizzle schema in
+Each service owns one PostgreSQL database reached through its own login role (ADR-002), locally and on the demo
+instance. Table names below are unqualified; each service sets `search_path` to its `DB_SCHEMA` (default `public`). The DDL below is the **design contract**; the Drizzle schema in
 `services/<name>/src/db/schema.ts` must produce exactly these tables, constraints and indexes, and the generated
 migrations in `services/<name>/drizzle/` are the source of truth at runtime.
 
@@ -926,7 +925,7 @@ CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
 | ph-notification | `dept/{dept}/rev{n}.json` (signed department bodies) | notification | — |
 
 Credentials per service and these grants are declared in `infra/seaweedfs/s3.json`. Bucket names come from
-`S3_BUCKET_*` variables; on AWS they carry an environment prefix (e.g. `ph-demo-cards`) because S3 names are global.
+`S3_BUCKET_*` variables, so a later move to Amazon S3 (where names are global) needs no code change.
 
 ## 14. Projections: what each service copies from events
 

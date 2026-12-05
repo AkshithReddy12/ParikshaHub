@@ -13,3 +13,9 @@
 		file_server
 	}
 }
+
+# Presigned object downloads and uploads (admit cards, photos, documents). Caddy keeps the original Host header,
+# so the S3 signature, which was made for files.{$PUBLIC_HOST}, verifies at SeaweedFS.
+files.{$PUBLIC_HOST} {
+	reverse_proxy objectstore:8333
+}

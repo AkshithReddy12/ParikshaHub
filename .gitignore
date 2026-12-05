@@ -9,3 +9,13 @@ coverage/
 .vscode/
 .idea/
 loadtest/results/
+
+# Database dumps and backups (may contain personal data)
+backups/
+*.sql.gz
+*.dump
+*.pgdump
+*.backup
+# Local env files of any name
+*.env
+!.env.example

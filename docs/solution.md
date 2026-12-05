@@ -140,46 +140,54 @@ flowchart LR
 
 ### 3.3 Deployment
 
-The same images and code run in two shapes; only environment variables differ (ADR-010).
+The same images, compose file and code run in two shapes; only environment variables and one compose override
+differ (ADR-010). The public demo is **everything in containers on one EC2 instance**: no managed database, broker,
+cache or object store.
 
-| | Local (reviewer, tests, scenario runner, load test) | Public demo (AWS) |
+| | Local (reviewer, tests, scenario runner, load test) | Public demo (one AWS EC2 instance) |
 |---|---|---|
-| Start | `docker compose up -d --build` | `docker compose -f docker-compose.yml -f deploy/aws/compose.aws.yml up -d` on one EC2 instance |
+| Start | `docker compose up -d --build` | `docker compose -f docker-compose.yml -f deploy/aws/compose.aws.yml up -d` |
 | App processes | **One container per service and per worker**, so any one can be scaled, killed or restarted alone (brief: Environment) | Services **bundled** into 3 app containers (`edge`, `core`, `workers`) plus 1 `simulators` container |
-| PostgreSQL | One container, one database + role per service | One Amazon RDS instance, one **schema** + role per service |
-| Object storage | SeaweedFS (S3 API) | Amazon S3 |
-| Broker / cache | RabbitMQ and Redis containers | Same containers on the EC2 instance (managed Amazon MQ / ElastiCache are a config swap, not used to stay within credits) |
-| TLS | none (localhost) | Caddy container with an automatic Let's Encrypt certificate (NFR-SEC-004) |
+| PostgreSQL | Container; one database + role per service | Same container and layout, data on the instance's EBS volume |
+| Object storage | SeaweedFS container (S3 API) | Same SeaweedFS container, data on EBS; presigned URLs served at `files.<host>` |
+| Broker / cache | RabbitMQ and Redis containers | Same containers |
+| TLS | none (localhost) | Caddy container with automatic Let's Encrypt certificates (NFR-SEC-004) |
+| Backups | not needed | Daily EBS snapshots (Data Lifecycle Manager, 7 kept) + nightly `pg_dump` per service database |
 | WhatsApp / SMS / gateway / hubs / departments | Simulators | Same simulators (no real sends) |
 | Scale tests | Scenario runner at full or scaled size; load test | Demo data only; scenarios runnable on demand at small size |
 
 ```mermaid
 flowchart LR
   U[Browser / reviewer] -->|HTTPS| CADDY
-  subgraph EC2["EC2 (t4g.medium, Docker Compose)"]
-    CADDY[caddy<br/>TLS, static web]
+  subgraph EC2["EC2 t4g.medium (4 GB), Docker Compose, 30 GB gp3 EBS"]
+    CADDY[caddy<br/>TLS, static web,<br/>files.host -> objectstore]
     EDGE[edge<br/>gateway + public-read + history]
     CORE[core<br/>application, catalog, payment, allocation,<br/>admitcard, scanning, evaluation, results, notification]
     WRK[workers<br/>all worker types, 1 replica each]
     SIM[simulators<br/>payment, SMS, WhatsApp, hub, department]
     MQ{{rabbitmq}}
     RD[(redis)]
+    PG[(postgres<br/>database + role per service)]
+    S3[(seaweedfs<br/>S3 API)]
   end
   CADDY --> EDGE
+  CADDY --> S3
   EDGE --> CORE
   CORE <--> MQ
   WRK <--> MQ
   EDGE --- RD
   WRK --- RD
-  CORE & WRK & EDGE --> RDS[(Amazon RDS PostgreSQL<br/>schema + role per service)]
-  CORE & WRK & EDGE --> S3[(Amazon S3)]
+  CORE & WRK & EDGE --> PG
+  CORE & WRK & EDGE --> S3
   WRK --> SIM
   SIM -->|callbacks| CADDY
+  EC2 -.->|daily EBS snapshot| SNAP[(EBS snapshots)]
 ```
 
 Bundling does not weaken the boundaries: inside a bundle each service keeps its own DB role and connection pool,
-its own S3 prefix, its own queues, and its own port; services still talk only through the broker and HTTP.
-Details, sizing and cost are in [operations.md](operations.md).
+its own bucket credentials, its own queues, and its own port; services still talk only through the broker and HTTP.
+Because code uses only the S3 API and connection URLs from env, moving to RDS, S3, Amazon MQ or ElastiCache later is a
+configuration change (operations.md §6). Details, sizing and cost are in [operations.md](operations.md).
 
 ## 4. Service and worker boundaries
 
@@ -262,19 +270,17 @@ Short ADRs. Each: context → decision → consequences.
 - **Consequences.** At-least-once delivery everywhere, so every consumer is idempotent (inbox table). Ordering is not
   relied on; aggregate versions are.
 
-### ADR-002 One PostgreSQL instance, one login role per service
+### ADR-002 One PostgreSQL instance, one database and role per service
 
-- **Decision.** Every service connects with its **own login role** to its **own namespace**, given by two variables:
-  `DATABASE_URL` and `DB_SCHEMA`.
-  - Local: a single Postgres container hosts `ph_application`, `ph_payment`, …; each role has `CONNECT` only on its
-    own database (`DB_SCHEMA=public`).
-  - AWS demo: one RDS instance, one database `parikshahub`, one **schema** per service (`application`, `payment`, …);
-    each role has `USAGE`/`CREATE` only on its own schema and no grants on any other (`deploy/aws/rds-init.sql`).
-- **Why.** Both forms make "no service reads another's database" a permission the database enforces, not a
-  convention. One instance keeps cost low; moving a service to its own instance later is a `DATABASE_URL` change.
-- **Consequences.** Migrations are generated per service and applied with `search_path` set to `DB_SCHEMA`, so the
-  same migration files serve both layouts. A shared instance is a shared failure and capacity domain; accepted for the
-  demo, and stated in operations.md.
+- **Decision.** A single Postgres container hosts `ph_application`, `ph_payment`, …, each owned by its own login role
+  that has `CONNECT` only on its own database. Each service gets `DATABASE_URL` (and `DB_SCHEMA`, default `public`)
+  from env. The same layout runs locally and on the demo instance.
+- **Why.** Satisfies "no service reads another's database" in a way that the database enforces, not just by
+  convention, while keeping the one-command setup and the demo light.
+- **Consequences.** One instance is a shared failure and capacity domain; accepted for local and demo, stated in
+  operations.md. Moving a service to its own instance (or to RDS, as one schema + role per service on a shared
+  instance) is a `DATABASE_URL` / `DB_SCHEMA` change; migrations run with `search_path` set to `DB_SCHEMA`, so the
+  same migration files serve either layout.
 
 ### ADR-003 ORM: Drizzle with SQL migrations
 
@@ -292,11 +298,10 @@ Short ADRs. Each: context → decision → consequences.
 - **Buckets** are owned per service (`ph-application`, `ph-scanning`, `ph-cards`, `ph-results`). A cross-service read is
   an explicit, read-only grant on **immutable, versioned keys** (e.g. admitcard may read `photos/{id}/v{n}`), declared
   in `infra/seaweedfs/s3.json` locally.
-- **Production.** Code touches storage only through the S3 API with `S3_ENDPOINT` (empty = AWS), `S3_REGION`,
-  `S3_FORCE_PATH_STYLE` and per-service bucket names from env (`S3_BUCKET_CARDS`, …). On AWS the buckets are real S3
-  buckets with Block Public Access on; browsers only ever get presigned URLs (≤ 5 min). The EC2 instance role grants
-  only these buckets. Per-service grants inside the instance are coarser than locally, because bundled services share
-  the instance role; per-service IAM users are the documented upgrade path (operations.md).
+- **Demo and later.** The demo deployment runs the same SeaweedFS container on the EC2 instance. Code touches storage
+  only through the S3 API with `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT` (host used when presigning URLs for browsers),
+  `S3_REGION`, `S3_FORCE_PATH_STYLE` and per-service bucket names from env (`S3_BUCKET_CARDS`, …). Switching to
+  Amazon S3 is a matter of clearing `S3_ENDPOINT` and using an instance role; no code changes.
 
 ### ADR-005 Transactional outbox + inbox in a shared platform library
 
@@ -344,34 +349,38 @@ Short ADRs. Each: context → decision → consequences.
 | vitest | Unit, integration and scenario tests |
 | fast-check | Random action sequences with shrinking (TEST-004) |
 | k6 (container) | Result lookup load test (TEST-005) |
-| Caddy (demo deploy only) | TLS on the public URL with automatic certificates (NFR-SEC-004) |
+| Caddy (demo deploy only) | TLS on the public URL with automatic certificates (NFR-SEC-004); routes `files.<host>` to SeaweedFS for presigned downloads |
 
-### ADR-010 Deployment: one EC2 instance with Docker Compose, RDS and S3
+### ADR-010 Deployment: everything in containers on one EC2 instance
 
 - **Context.** The brief requires a public URL with demo data and a login per role; the reviewer's local run needs
-  every component as its own container. Budget is the AWS free plan (credits for about 6 months), so the demo cannot
-  run 12 services, 8 worker types and 5 simulators as separate managed resources.
+  every component as its own container. This is a demo on the AWS free plan (credits for about 6 months), so it
+  should cost little and be the same system the reviewer runs locally.
 - **Decision.**
   1. **Twelve-factor config.** Every setting and secret comes from environment variables, validated at start-up with
-     zod; nothing environment-specific is in code or images. Secrets on AWS live in SSM Parameter Store and are
-     written to the instance's `.env` at deploy; none are committed (NFR-SEC-003).
+     zod; nothing environment-specific is in code or images. On the instance, secrets live in a root-only `.env`
+     generated at deploy time (or pulled from SSM Parameter Store); none are committed (NFR-SEC-003).
   2. **Bundling.** Each service and worker exports `start()`. The container entrypoint reads `PH_COMPONENTS`
      (e.g. `gateway,public-read,history`) and starts each listed component in the same Node process on its own port.
-     Locally every container lists one component; on AWS three containers list several.
+     Locally every container lists one component; on the demo three containers list several.
   3. **Health.** Every component serves `GET /healthz` (process alive) and `GET /readyz` (its DB, broker channel and
      Redis reachable); a bundle's container health check calls each of its components. Compose restarts unhealthy
      containers.
-  4. **Hosting.** One EC2 `t4g.medium` (ARM, 4 GB) running Compose: Caddy, edge, core, workers, simulators, RabbitMQ,
-     Redis. RDS PostgreSQL `db.t4g.micro` and S3 are managed. RabbitMQ and Redis stay as containers to remain inside
-     credits; Amazon MQ and ElastiCache are drop-in by changing `AMQP_URL` and `REDIS_URL`.
-  5. **Test control on the demo.** `TEST_CONTROL_ENABLED=true` on the demo so reviewers can run scenarios against it
+  4. **Hosting.** One EC2 `t4g.medium` (ARM, 4 GB) with a 30 GB gp3 volume runs the whole compose stack: Caddy, edge,
+     core, workers, simulators, PostgreSQL, SeaweedFS, RabbitMQ and Redis. No RDS, S3, Amazon MQ or ElastiCache.
+  5. **Backups.** Daily EBS snapshots of the data volume (Data Lifecycle Manager, keep 7) plus a nightly `pg_dump`
+     of each service database to the same volume, so a single database can be restored without rolling back the
+     whole disk.
+  6. **Test control on the demo.** `TEST_CONTROL_ENABLED=true` on the demo so reviewers can run scenarios against it
      (brief: "runnable against the live system on demand"); the endpoints require the `BOARD_ADMIN` role and are
      audited. A real production deployment sets it to false.
-- **Why not ECS/Fargate or one service per instance.** More moving parts and cost for no gain at demo size; the
-  container images are the same, so moving to ECS later is a deployment change, not a code change.
-- **Consequences.** The demo has no high availability (single instance) and cannot carry the brief's full load; the
-  load test runs locally and the operations document extrapolates. Killing one worker on the demo means restarting
-  the `workers` bundle; the per-worker kill and scale demonstrations (Scenario 4 / 11 in the video) run locally.
+- **Why not RDS + S3, or ECS.** For a demo they add cost and set-up without changing what is being demonstrated.
+  Because storage is S3-API-only and every connection comes from env, they remain a configuration change, not a code
+  change (operations.md §6).
+- **Consequences.** Data durability rests on the EBS volume and its snapshots; the demo has no high availability and
+  cannot carry the brief's full load. The load test runs locally and the operations document extrapolates. Killing one
+  worker on the demo means restarting the `workers` bundle; the per-worker kill and scale demonstrations
+  (Scenario 4 / 11 in the video) run locally.
 
 ## 8. Scenario status
 

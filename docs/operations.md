@@ -1,58 +1,65 @@
 # ParikshaHub — Operations
 
-> Status: **deployed setup designed (step 1)**. Admit-card release and result-day plans, measured numbers,
+> Status: **deployed setup designed (step 1)**: everything in containers on one EC2 instance. Admit-card release and result-day plans, measured numbers,
 > monitoring and alerts are filled in as the system is built and load-tested. Decision record: ADR-010 in
-> [solution.md](solution.md#adr-010-deployment-one-ec2-instance-with-docker-compose-rds-and-s3).
+> [solution.md](solution.md#adr-010-deployment-everything-in-containers-on-one-ec2-instance).
 
-## 1. Deployed setup (public demo on AWS)
+## 1. Deployed setup (public demo on one AWS EC2 instance)
 
 ### 1.1 Shape
 
-| Piece | AWS resource | Notes |
+Everything runs as containers on one instance, from the same compose file the reviewer runs locally plus a small
+override. No managed AWS data services are used.
+
+| Piece | Resource | Notes |
 |---|---|---|
-| App host | 1 × EC2 `t4g.medium` (ARM64, 2 vCPU, 4 GB), Amazon Linux 2023, Docker + Compose plugin, 30 GB gp3 | `t4g.small` (2 GB) is the floor; RabbitMQ + Redis + 4 Node containers are tight in 2 GB |
-| Public address | Elastic IP; DNS name (own domain, or `<ip-with-dashes>.sslip.io`) | Security group: 80 and 443 from anywhere; 22 from the operator's IP only |
-| TLS | Caddy container, automatic Let's Encrypt certificate | |
-| Database | RDS PostgreSQL 17, `db.t4g.micro`, 20 GB gp3, single-AZ, automated backups 7 days | One database `parikshahub`, one schema + role per service (`deploy/aws/rds-init.sh`). Not publicly accessible; security group allows only the EC2 instance |
-| Object storage | S3 buckets `ph-<env>-application`, `-cards`, `-scanning`, `-allocation`, `-evaluation`, `-results`, `-notification` | Block Public Access on; SSE-S3; access only through presigned URLs (≤ 5 min) |
-| Broker | RabbitMQ 4.1 container on the instance, volume on EBS | Management UI not exposed publicly (SSH tunnel) |
-| Cache | Redis 8 container on the instance, AOF on | |
-| Secrets | SSM Parameter Store (SecureString) | Pulled into `.env` on the instance at deploy; IAM instance role can read only `/parikshahub/*` |
-| IAM | Instance role: S3 on the `ph-<env>-*` buckets only, SSM read on `/parikshahub/*` | No access keys on the instance |
-| Logs | Container JSON logs with `trace_id`; `docker compose logs` on the instance | CloudWatch agent optional (cost) |
+| Host | 1 × EC2 `t4g.medium` (ARM64, 2 vCPU, 4 GB), Amazon Linux 2023, Docker + Compose plugin | 4 GB is the minimum: Postgres, SeaweedFS, RabbitMQ, Redis and 4 Node containers share it. `t3.medium` (x86, 4 GB) is the alternative |
+| Disk | 30 GB gp3 EBS root volume | Holds Docker volumes for Postgres, SeaweedFS, RabbitMQ, Redis and the nightly dumps |
+| Public address | Elastic IP; DNS name (own domain, or `<ip-with-dashes>.sslip.io`) | Two names: `<host>` (app) and `files.<host>` (presigned object downloads) |
+| Firewall | Security group: 80, 443 from anywhere; 22 from the operator's IP only | Postgres, RabbitMQ, Redis and SeaweedFS ports are not published on the demo |
+| TLS | Caddy container, automatic Let's Encrypt certificates | `deploy/aws/Caddyfile` |
+| Secrets | Root-only `.env` on the instance, generated at deploy (optionally pulled from SSM Parameter Store) | Never committed |
+| Backups | Daily EBS snapshot (Data Lifecycle Manager, keep 7) + nightly `pg_dump` per service database (`deploy/aws/backup-db.sh`, keep 7) | Restore a single service database from its dump, or the whole disk from a snapshot |
+| Logs | Container JSON logs with `trace_id`; `docker compose logs` | Log rotation via Docker `max-size` |
 
 ### 1.2 Containers on the instance
 
 | Container | `PH_COMPONENTS` | Memory limit |
 |---|---|---|
 | caddy | — | 64 MB |
-| edge | `gateway,public-read,history` | 512 MB |
-| core | `application,catalog,payment,allocation,admitcard,scanning,evaluation,results,notification` | 1 GB |
-| workers | `payment-reconciler,allocation-worker,card-worker,ingest-worker,scoring-worker,sms-sender,whatsapp-sender,department-deliverer` | 1 GB |
-| simulators | `sim-payment,sim-sms,sim-whatsapp,sim-hub,sim-department` | 256 MB |
-| rabbitmq | — | 512 MB (memory watermark 0.6) |
-| redis | — | 256 MB |
+| edge | `gateway,public-read,history` | 384 MB |
+| core | `application,catalog,payment,allocation,admitcard,scanning,evaluation,results,notification` | 768 MB |
+| workers | `payment-reconciler,allocation-worker,card-worker,ingest-worker,scoring-worker,sms-sender,whatsapp-sender,department-deliverer` | 768 MB |
+| simulators | `sim-payment,sim-sms,sim-whatsapp,sim-hub,sim-department` | 192 MB |
+| postgres | — | 512 MB (`shared_buffers=128MB`) |
+| objectstore (SeaweedFS) | — | 256 MB |
+| rabbitmq | — | 384 MB (memory watermark 0.6) |
+| redis | — | 128 MB |
 
-The same image runs every app container; only `PH_COMPONENTS` and env differ. Locally each component runs in its own
-container instead, which is what the brief's "scale, stop, kill or restart any single component" demonstrations use.
+Total limits ≈ 3.4 GB of the 4 GB, leaving room for the OS and Docker. The same app image runs every app container;
+only `PH_COMPONENTS` and env differ. Locally each component runs in its own container instead, which is what the
+brief's "scale, stop, kill or restart any single component" demonstrations use.
 
 ### 1.3 Configuration (all from environment)
 
-| Variable | Local | AWS demo |
+| Variable | Local | Demo instance |
 |---|---|---|
-| `DATABASE_URL_<SERVICE>` | `postgres://ph_<svc>:…@postgres:5432/ph_<svc>` | `postgres://ph_<svc>:…@<rds-endpoint>:5432/parikshahub?sslmode=require` |
-| `DB_SCHEMA_<SERVICE>` | `public` | `<svc>` |
-| `AMQP_URL` | `amqp://ph:…@rabbitmq:5672` | same (container) or Amazon MQ `amqps://…` |
-| `REDIS_URL` | `redis://redis:6379` | same (container) or ElastiCache |
-| `S3_ENDPOINT` | `http://objectstore:8333` | empty (AWS default endpoint) |
-| `S3_REGION` / `S3_FORCE_PATH_STYLE` | `us-east-1` / `true` | e.g. `ap-south-1` / `false` |
-| `S3_BUCKET_<NAME>` | `ph-cards`, … | `ph-demo-cards`, … |
-| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | per-service SeaweedFS identity | unset (instance role) |
-| `PUBLIC_BASE_URL` | `http://localhost:8080` | `https://<PUBLIC_HOST>` |
+| `DATABASE_URL_<SERVICE>` | `postgres://ph_<svc>:…@postgres:5432/ph_<svc>` | same, generated passwords |
+| `DB_SCHEMA_<SERVICE>` | `public` | `public` |
+| `AMQP_URL` | `amqp://ph:…@rabbitmq:5672` | same, generated password |
+| `REDIS_URL` | `redis://redis:6379` | same |
+| `S3_ENDPOINT` | `http://objectstore:8333` | same |
+| `S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | `https://files.<host>` |
+| `S3_REGION` / `S3_FORCE_PATH_STYLE` | `us-east-1` / `true` | same |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | per-service SeaweedFS identity | per-service identity, generated secrets |
+| `PUBLIC_BASE_URL` | `http://localhost:8080` | `https://<host>` |
 | `TEST_CONTROL_ENABLED` | `true` | `true` on the demo (admin-only, audited); `false` in real production |
-| `*_SECRET` (HMAC, QR signing, field encryption key) | demo values in `.env.example` | SSM SecureString |
+| `*_SECRET` (HMAC, QR signing, field encryption key) | demo values in `.env.example` | generated per deploy |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
+
+Presigned URLs are signed for `S3_PUBLIC_ENDPOINT`. Caddy forwards `files.<host>` to SeaweedFS with the original
+`Host` header, so the signature SeaweedFS checks matches the one the browser was given.
 
 ### 1.4 Health
 
@@ -63,35 +70,42 @@ Start-up validates every variable with zod and refuses to start on a missing or 
 
 ### 1.5 Deploy steps (summary)
 
-1. Create the S3 buckets, the RDS instance, the SSM parameters and the IAM instance role (one-off; commands in
-   `deploy/aws/README.md`, added with the services).
-2. Launch the EC2 instance with the role and Elastic IP; install Docker; clone the repository.
-3. `deploy/aws/rds-init.sh` once; then `docker compose -f docker-compose.yml -f deploy/aws/compose.aws.yml up -d`
-   (the override file is added with the services). Migrations run per service on start; the seeder loads demo data and
-   one login per role.
-4. Point DNS at the Elastic IP; Caddy obtains the certificate on first request.
+1. Launch the EC2 instance (30 GB gp3) with an Elastic IP; install Docker and the Compose plugin; point DNS for
+   `<host>` and `files.<host>` at the Elastic IP.
+2. Clone the repository; generate `.env` (`deploy/aws/make-env.sh`, added with the services).
+3. `docker compose -f docker-compose.yml -f deploy/aws/compose.aws.yml up -d --build` (the override, added with the
+   services, swaps in the bundled app containers, Caddy and memory limits, and stops publishing data-store ports).
+   Migrations run per service on start; the seeder loads demo data and one login per role.
+4. Create the Data Lifecycle Manager policy for daily snapshots, and a cron entry for `deploy/aws/backup-db.sh`.
 
-### 1.6 Rough monthly cost (demo)
+### 1.6 Restore
+
+- One service database: `gunzip -c backups/<date>/ph_<svc>.sql.gz | docker compose exec -T postgres psql -U ph_root -d ph_<svc>`
+  after recreating that database (its events are still in other services' inboxes and in `history`, so read models
+  can be rebuilt afterwards).
+- Whole instance: create a volume from the latest snapshot, attach, and start the stack. Data since the snapshot is
+  lost (RPO up to 24 h on the demo; NFR-AVL-002's RPO 0 applies to a production setup, §6).
+
+### 1.7 Rough monthly cost (demo)
 
 Approximate on-demand prices; check the AWS pricing pages for the chosen region before relying on them.
 
 | Item | Approx. per month |
 |---|---|
-| EC2 `t4g.medium` (≈ $0.034/h) | ≈ $25 (`t4g.small` ≈ $12) |
+| EC2 `t4g.medium` (≈ $0.034/h) | ≈ $25 |
 | EBS 30 GB gp3 | ≈ $2.5 |
+| EBS snapshots (incremental, 7 kept) | ≈ $1 |
 | Public IPv4 address (≈ $0.005/h) | ≈ $3.6 |
-| RDS `db.t4g.micro` + 20 GB gp3 | ≈ $14 |
-| S3 (a few GB of demo cards and sheets, requests) | < $1 |
 | Data transfer out (demo traffic) | < $1 |
-| **Total** | **≈ $45** (≈ $32 with `t4g.small`) |
+| **Total** | **≈ $33** |
 
 New AWS accounts on the free plan receive up to $200 of credits valid for 6 months
 ([AWS announcement](https://aws.amazon.com/about-aws/whats-new/2025/07/aws-free-tier-credits-month-free-plan)),
 which covers this demo for the review period. A budget alarm at $20 is set on the account.
 
-### 1.7 What the demo deliberately is not
+### 1.8 What the demo deliberately is not
 
-- Not highly available: one instance, single-AZ RDS. Recovery is restart or redeploy (RTO target 30 min, NFR-AVL-002).
+- Not highly available: one instance; data durability is the EBS volume plus snapshots and dumps.
 - Not sized for the brief's full load. Full-scale scenario runs and the result-lookup load test run locally; section 3
   extrapolates to the production shape.
 - No real payment, SMS, WhatsApp, hub or department integration: the simulators run on the instance.
@@ -116,5 +130,6 @@ _TODO: metrics and alert thresholds from NFR-OPS-003/004._
 
 ## 6. Production shape (beyond the demo)
 
-_TODO: separate RDS instances per service group, Amazon MQ cluster, ElastiCache with replicas, ECS services per
-component with autoscaling on queue depth, CloudFront in front of public-read._
+_TODO: managed data services (RDS with synchronous standby for RPO 0, Amazon S3, Amazon MQ cluster, ElastiCache with
+replicas) via env changes only, ECS services per component with autoscaling on queue depth, CloudFront in front of
+public-read._

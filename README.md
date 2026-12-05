@@ -28,9 +28,9 @@ At this step the command starts the data stores and broker only:
 
 _To come: tests, scenario runner, load test, scaling a worker, demo logins, live URL, video link._
 
-**Deployment.** The public demo runs on AWS: one EC2 instance with Docker Compose, Amazon RDS PostgreSQL (one
-schema and role per service) and Amazon S3, with the services bundled into a few containers. Every setting comes
-from environment variables. See [ADR-010](docs/solution.md#adr-010-deployment-one-ec2-instance-with-docker-compose-rds-and-s3)
+**Deployment.** The public demo runs everything in containers on one AWS EC2 instance (Postgres, SeaweedFS, RabbitMQ
+and Redis included), with the app services bundled into a few containers, HTTPS via Caddy, and daily EBS snapshots.
+Every setting comes from environment variables. See [ADR-010](docs/solution.md#adr-010-deployment-everything-in-containers-on-one-ec2-instance)
 and [operations.md](docs/operations.md).
 
 ## Stack
@@ -42,7 +42,7 @@ and [operations.md](docs/operations.md).
 | Database | PostgreSQL 17 + Drizzle ORM with SQL migrations | Required; Drizzle declares the CHECK and partial unique constraints the invariants rely on ([ADR-003](docs/solution.md#adr-003-orm-drizzle-with-sql-migrations)) |
 | Cache | Redis 8 | Required; read models, platform clock, shared rate limiter |
 | Broker and queues | RabbitMQ 4 (quorum queues) | Native retries, DLQs, priority queues, back-pressure ([ADR-001](docs/solution.md#adr-001-broker-rabbitmq-4-quorum-queues)) |
-| Object storage | SeaweedFS (S3 API) locally, Amazon S3 on AWS | Code uses only the S3 API; MinIO's free edition was archived in 2025 ([ADR-004](docs/solution.md#adr-004-object-storage-seaweedfs-s3-api)) |
+| Object storage | SeaweedFS (S3 API), locally and on the demo | Code uses only the S3 API; MinIO's free edition was archived in 2025 ([ADR-004](docs/solution.md#adr-004-object-storage-seaweedfs-s3-api)) |
 
 ## Repository layout
 
@@ -55,7 +55,7 @@ simulators/<name>/   Payment gateway, SMS, WhatsApp, scanning hub, department en
 tests/               Scenario runner, scenario tests, random-sequence (property) tests
 loadtest/            k6 result-lookup load test
 infra/               Postgres init, RabbitMQ and SeaweedFS config
-deploy/aws/          RDS schema/role init, Caddy TLS config (AWS demo deployment)
+deploy/aws/          Demo deployment on one EC2 instance: Caddy TLS config, database backup script
 docs/                SRS, solution, data model, OpenAPI, events, operations
 ```
 
