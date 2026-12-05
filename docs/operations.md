@@ -56,6 +56,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | `https://<host>` |
 | `TEST_CONTROL_ENABLED` | `true` | `true` on the demo (admin-only, audited); `false` in real production |
 | `*_SECRET` (HMAC, QR signing, field encryption key) | demo values in `.env.example` | generated per deploy |
+| `DEPLOYED` | `false` | `true` on every container: each service refuses to start with a local default secret or key (`INTERNAL_IDENTITY_SECRET`, `GATEWAY_SIM_SECRET`, `MOBILE_ENCRYPTION_KEY`, `FIELD_ENCRYPTION_KEY`, `S3_SECRET_KEY`, `DEMO_PASSWORD`), since those are public in the repository |
 | `INTERNAL_IDENTITY_SECRET` | demo value | generated per deploy; the gateway signs the caller's identity with it and services verify it |
 | `PH_COMPONENTS` | one component per container | the bundle's components, e.g. `gateway,public-read,history` |
 | `PORT`, `PORT_<COMPONENT>` | per container | `PORT_<COMPONENT>` gives each component of a bundle its own port |

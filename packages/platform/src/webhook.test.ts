@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FieldCipher, mask } from './fieldcrypto.js';
-import { signWebhook, verifyWebhook } from './webhook.js';
+import { signCheckout, signWebhook, verifyCheckout, verifyWebhook } from './webhook.js';
 
 const NOW = Date.UTC(2026, 11, 5, 10, 0, 0);
 const at = (ms: number) => ({ nowMs: () => ms });
@@ -53,5 +53,14 @@ describe('field encryption', () => {
   it('refuses a short key and masks values', () => {
     expect(() => new FieldCipher('abcd')).toThrow(/32 bytes/);
     expect(mask('123456789012')).toBe('XXXXXXXX9012');
+  });
+
+  it('binds a checkout amount to its order', () => {
+    const sig = signCheckout('s', 'order-1', 50_000);
+    expect(verifyCheckout('s', 'order-1', 50_000, sig)).toBe(true);
+    expect(verifyCheckout('s', 'order-1', 100, sig)).toBe(false);
+    expect(verifyCheckout('s', 'order-2', 50_000, sig)).toBe(false);
+    expect(verifyCheckout('other', 'order-1', 50_000, sig)).toBe(false);
+    expect(verifyCheckout('s', 'order-1', 50_000, 'short')).toBe(false);
   });
 });

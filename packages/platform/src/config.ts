@@ -49,6 +49,8 @@ export const baseEnvSchema = z
     TEST_CONTROL_ENABLED: flag.default(false),
     PORT: port.default(3000),
     REDIS_URL: z.url({ protocol: /^rediss?$/, error: 'must be a redis:// URL' }),
+    /** Set on every container of a deployment (the demo): the local default secrets are then refused. */
+    DEPLOYED: flag.default(false),
   })
   .refine((env) => !(env.NODE_ENV === 'production' && env.TEST_CONTROL_ENABLED), {
     path: ['TEST_CONTROL_ENABLED'],
@@ -56,6 +58,43 @@ export const baseEnvSchema = z
   });
 
 export type BaseEnv = z.output<typeof baseEnvSchema>;
+
+/**
+ * The secrets docker-compose.yml uses when nothing else is set. They are public (they are in the repository), so a
+ * deployment must replace every one: anyone could sign identities, payment callbacks or decrypt PII with them.
+ */
+export const LOCAL_DEFAULT_SECRETS: ReadonlySet<string> = new Set([
+  'local-internal-identity-secret',
+  'local-payment-sim-secret',
+  '6c6f63616c2d6d6f62696c652d6b65792d6e6f742d666f722d70726f64756374',
+  '6c6f63616c2d6669656c642d6b65792d2d6e6f742d666f722d70726f64756374',
+  'ph_application_local_secret',
+  'parikshahub-demo',
+]);
+
+/**
+ * Adds a check to a service's env schema: when deployed (`DEPLOYED=true` or `NODE_ENV=production`), none of `keys`
+ * may hold a local default secret.
+ */
+export function refuseLocalDefaults<S extends z.ZodType<BaseEnv>>(
+  schema: S,
+  keys: readonly string[],
+) {
+  return schema.superRefine((env, ctx) => {
+    if (!env.DEPLOYED && env.NODE_ENV !== 'production') return;
+    const values = env as unknown as Record<string, unknown>;
+    for (const key of keys) {
+      const value = values[key];
+      if (typeof value === 'string' && LOCAL_DEFAULT_SECRETS.has(value)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: 'must not be the local default when deployed (DEPLOYED=true)',
+        });
+      }
+    }
+  });
+}
 
 export interface ServiceDbEnv {
   readonly url: string;

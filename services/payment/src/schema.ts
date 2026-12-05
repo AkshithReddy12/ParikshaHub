@@ -57,6 +57,8 @@ export const paymentOrder = pgTable(
     createdAt: tz('created_at').notNull(),
     expiresAt: tz('expires_at').notNull(),
     resolvedAt: tz('resolved_at'),
+    /** Why a FAILED order failed: GATEWAY_FAILED, EXPIRED, NO_ANSWER or AMOUNT_MISMATCH (terminal: refunded). */
+    failureReason: text('failure_reason'),
     version: bigint('version', { mode: 'number' }).notNull().default(1),
   },
   (t) => [
@@ -82,7 +84,13 @@ export const gatewayEvent = pgTable('gateway_event', {
   processedAt: tz('processed_at'),
 });
 
-export const ledgerKind = pgEnum('ledger_kind', ['CHARGE', 'DUPLICATE_CHARGE', 'REFUND']);
+export const ledgerKind = pgEnum('ledger_kind', [
+  'CHARGE',
+  'DUPLICATE_CHARGE',
+  /** The gateway took a different amount than the order's: recorded, never counted, refunded. */
+  'MISMATCHED_CHARGE',
+  'REFUND',
+]);
 
 /** Append-only (trigger in the migration). One net charge per obligation. */
 export const ledgerEntry = pgTable(
@@ -119,7 +127,7 @@ export const refund = pgTable(
   'refund',
   {
     id: uuid('id').primaryKey(),
-    /** 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER'. */
+    /** 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER' | 'AMOUNT_MISMATCH'. */
     sourceType: text('source_type').notNull(),
     /** Objection id or duplicate order id. */
     sourceId: text('source_id').notNull(),

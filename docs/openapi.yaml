@@ -179,15 +179,18 @@ paths:
                 sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
       responses:
         '201':
-          description: Upload slot. Re-requesting with the same sha256 returns the existing slot.
+          description: |
+            Upload slot. Re-requesting with the same sha256 returns the existing slot. The URL uploads to an incoming
+            key; the file is checked and moved to its final key when attached or submitted. Once verified, `url` and
+            `expiresAt` are null: a verified file is never replaced.
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   uploadId: { type: string }
-                  url: { type: string, format: uri }
-                  expiresAt: { type: string, format: date-time }
+                  url: { type: [string, 'null'], format: uri }
+                  expiresAt: { type: [string, 'null'], format: date-time }
                   alreadyUploaded: { type: boolean }
   /me/documents:
     get:
@@ -234,7 +237,9 @@ paths:
       description: |
         Refused with 409 ORDER_ALREADY_OPEN while another order for the same obligation is open (D-10), and 409
         NOT_DUE once it is paid or waived. Returns the gateway redirect; the order starts PENDING. A status query is
-        scheduled for 2 minutes later on the platform clock in case no callback comes.
+        scheduled for 2 minutes later on the platform clock in case no callback comes. The redirect carries
+        `amountPaise` and `sig` (HMAC of order id and amount with the gateway secret): the gateway refuses a
+        checkout whose amount was edited (400 AMOUNT_TAMPERED).
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
         - { name: obligationId, in: path, required: true, schema: { type: string } }
@@ -985,8 +990,9 @@ paths:
       summary: Payment gateway callback (HMAC-verified, stored raw, processed once per gateway event id)
       description: |
         Signature over the raw body with `X-Timestamp` (±5 minutes). A bad or missing signature is answered 401 and
-        not stored. Every signed report is answered 200 with what it did: CHARGED, DUPLICATE_CHARGE (refunded
-        automatically, once), FAILED, NO_CHANGE (late or repeated), ALREADY_PROCESSED, UNKNOWN_ORDER, AMOUNT_MISMATCH.
+        not stored; a body without `amountPaise` is answered 422. Every signed report is answered 200 with what it
+        did: CHARGED, DUPLICATE_CHARGE (refunded automatically, once), FAILED, NO_CHANGE (late or repeated),
+        ALREADY_PROCESSED, UNKNOWN_ORDER, AMOUNT_MISMATCH (the order fails, what was taken is refunded, alert).
       security: [{ webhookSignature: [] }]
       requestBody:
         required: true
@@ -994,13 +1000,13 @@ paths:
           application/json:
             schema:
               type: object
-              required: [gatewayEventId, orderId, status]
+              required: [gatewayEventId, orderId, status, amountPaise]
               properties:
                 gatewayEventId: { type: string }
                 orderId: { type: string }
                 gatewayRef: { type: string }
                 status: { type: string, enum: [SUCCESS, FAILED] }
-                amountPaise: { type: integer }
+                amountPaise: { type: integer, description: What the gateway took }
       responses:
         '200':
           description: Recorded (also for duplicates and late callbacks)
@@ -1068,7 +1074,8 @@ paths:
         `release` delivers held callbacks (body `{ count? }`; all when omitted), to deliver them late after moving the
         platform clock. `reset` clears faults and the simulator's state. Payment simulator faults: `timeout`,
         `statusQueryTimeout`, `holdCallbacks`, `duplicateCallbacks` (extra reports, new event ids), `repeatCallbacks`
-        (same event id again), `outcome` (SUCCESS | FAILED).
+        (same event id again), `outcome` (SUCCESS | FAILED), `chargeAmountPaise` (take another amount than the signed
+        one), `refundPending` (refunds stay PENDING until switched off).
       parameters:
         - { name: simulator, in: path, required: true, schema: { type: string, enum: [payment, sms, whatsapp, hub, department] } }
         - { name: action, in: path, required: true, schema: { type: string, enum: [release, reset] } }

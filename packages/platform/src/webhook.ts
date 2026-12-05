@@ -39,3 +39,26 @@ export function verifyWebhook(
   const given = Buffer.from(signature);
   return expected.length === given.length && timingSafeEqual(expected, given);
 }
+
+const checkoutMac = (secret: string, orderId: string, amountPaise: number): string =>
+  createHmac('sha256', secret).update(`checkout.${orderId}.${amountPaise}`).digest('hex');
+
+/**
+ * Binds an order's amount to the checkout link the candidate's browser carries (`?amountPaise=…&sig=…`), so the
+ * gateway charges what the payment service decided, not what the URL says. Shared secret with the gateway.
+ */
+export function signCheckout(secret: string, orderId: string, amountPaise: number): string {
+  return checkoutMac(secret, orderId, amountPaise);
+}
+
+/** True when `sig` binds exactly this order id and amount. */
+export function verifyCheckout(
+  secret: string,
+  orderId: string,
+  amountPaise: number,
+  sig: string,
+): boolean {
+  const expected = Buffer.from(checkoutMac(secret, orderId, amountPaise));
+  const given = Buffer.from(sig);
+  return expected.length === given.length && timingSafeEqual(expected, given);
+}

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createHttpApp, jsonBody, signWebhook } from '@ph/platform';
+import { createHttpApp, HttpError, jsonBody, signWebhook, verifyCheckout } from '@ph/platform';
 import express, { type Express } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -22,6 +22,10 @@ export const faultsSchema = z.object({
   repeatCallbacks: z.number().int().min(0).max(10).default(0),
   /** Outcome of the next payments. */
   outcome: z.enum(['SUCCESS', 'FAILED']).default('SUCCESS'),
+  /** A gateway bug: take this amount instead of the signed one (null: take the signed amount). */
+  chargeAmountPaise: z.number().int().min(1).nullable().default(null),
+  /** Refunds are accepted as PENDING and confirmed only once this is switched off again. */
+  refundPending: z.boolean().default(false),
 });
 export type Faults = z.output<typeof faultsSchema>;
 
@@ -58,7 +62,14 @@ export interface Simulator {
   release(count?: number): Promise<number>;
 }
 
-const payBody = z.object({ amountPaise: z.coerce.number().int().min(1) });
+const payBody = z.object({ amountPaise: z.coerce.number().int().min(1), sig: z.string().min(1) });
+
+interface Refund {
+  refundId: string;
+  orderId: string;
+  amountPaise: number;
+  status: 'CONFIRMED' | 'PENDING';
+}
 
 export function buildSimulator(options: SimulatorOptions): Simulator {
   const { logger } = options;
@@ -68,7 +79,18 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
   const timeoutMs = options.timeoutMs ?? 30_000;
   let faults: Faults = faultsSchema.parse({});
   const orders = new Map<string, Order>();
-  const refunds = new Map<string, { refundId: string; orderId: string; amountPaise: number }>();
+  const refunds = new Map<string, Refund>();
+  /** The amount comes from the payment service, signed into the checkout link: the browser cannot change it. */
+  const checkSignedAmount = (orderId: string, amountPaise: number, sig: string) => {
+    if (!verifyCheckout(options.secret, orderId, amountPaise, sig)) {
+      throw new HttpError(400, 'AMOUNT_TAMPERED', 'The checkout link does not match this order');
+    }
+  };
+  const refundView = (r: Refund) => ({ status: r.status, gatewayRefundId: `rf_${r.refundId}` });
+  const settle = (r: Refund) => {
+    if (r.status === 'PENDING' && !faults.refundPending) r.status = 'CONFIRMED';
+    return r;
+  };
   let held: Callback[] = [];
   let delivered = 0;
 
@@ -109,12 +131,17 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
     if (existing) return existing;
     const order: Order = {
       orderId,
-      amountPaise,
+      amountPaise: faults.chargeAmountPaise ?? amountPaise,
       status: faults.outcome,
       gatewayRef: `gw_${randomUUID()}`,
     };
     orders.set(orderId, order);
-    const base = { orderId, gatewayRef: order.gatewayRef, status: order.status, amountPaise };
+    const base = {
+      orderId,
+      gatewayRef: order.gatewayRef,
+      status: order.status,
+      amountPaise: order.amountPaise,
+    };
     const callbacks: Callback[] = [];
     for (let i = 0; i <= faults.duplicateCallbacks; i += 1) {
       const callback = { ...base, gatewayEventId: `gev_${randomUUID()}` };
@@ -129,13 +156,16 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
     // ---------------------------------------------------------- What the candidate's browser sees
     a.get('/checkout/:orderId', (req, res) => {
       const amount = Number(req.query.amountPaise ?? 0);
+      const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
+      checkSignedAmount(String(req.params.orderId), amount, sig);
       res
         .type('html')
         .send(
           `<!doctype html><meta charset="utf-8"><title>Payment gateway (simulator)</title>` +
             `<h1>Pay ₹${(amount / 100).toFixed(2)}</h1><p>Order ${req.params.orderId}</p>` +
             `<form method="post" action="/checkout/${encodeURIComponent(req.params.orderId)}/pay">` +
-            `<input type="hidden" name="amountPaise" value="${amount}"><button>Pay</button></form>`,
+            `<input type="hidden" name="amountPaise" value="${amount}">` +
+            `<input type="hidden" name="sig" value="${encodeURIComponent(sig)}"><button>Pay</button></form>`,
         );
     });
     a.post(
@@ -143,8 +173,10 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
       express.urlencoded({ extended: false }),
       ...jsonBody,
       async (req, res) => {
-        const { amountPaise } = payBody.parse(req.body);
-        const order = pay(String(req.params.orderId), amountPaise);
+        const { amountPaise, sig } = payBody.parse(req.body);
+        const orderId = String(req.params.orderId);
+        checkSignedAmount(orderId, amountPaise, sig);
+        const order = pay(orderId, amountPaise);
         if (faults.timeout) {
           await hang();
           res.status(504).json({ error: 'gateway timeout' });
@@ -180,8 +212,19 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
           amountPaise: z.number().int().min(1),
         })
         .parse(req.body);
-      if (!refunds.has(body.refundId)) refunds.set(body.refundId, body);
-      res.json({ status: 'CONFIRMED', gatewayRefundId: `rf_${body.refundId}` });
+      // Idempotent by refund id: the same refund sent again is the same refund.
+      const existing = refunds.get(body.refundId);
+      const r = existing ?? { ...body, status: faults.refundPending ? 'PENDING' : 'CONFIRMED' };
+      if (!existing) refunds.set(body.refundId, r);
+      res.json(refundView(settle(r)));
+    });
+    a.get('/refunds/:refundId', (req, res) => {
+      const r = refunds.get(String(req.params.refundId));
+      if (!r) {
+        res.status(404).json({ status: 'NOT_FOUND' });
+        return;
+      }
+      res.json(refundView(settle(r)));
     });
 
     // ---------------------------------------------------------- Control API (behind the platform's test control)

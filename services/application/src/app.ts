@@ -115,6 +115,9 @@ const candidateOf = (req: Request): string => {
   return identity.candidateId;
 };
 
+/** Where the browser PUTs a slot's file; verify() copies the checked bytes to the final key. */
+const incomingKey = (uploadId: string) => `incoming/${uploadId}`;
+
 const extension = (contentType: string) => (contentType === 'image/png' ? 'png' : 'jpg');
 
 function objectKey(
@@ -209,10 +212,14 @@ export function buildApplication(deps: ApplicationDeps): Express {
     return row!.id;
   };
 
-  /** Checks the uploaded object against its slot: present, same size and SHA-256, and really of its type. */
+  /**
+   * Checks what the browser uploaded (to `incoming/{uploadId}`) against its slot: present, same size and SHA-256,
+   * and really of its type. Only then does this service write those exact bytes to the final key, so the final
+   * object is never written by a browser and cannot change after it was verified.
+   */
   const verify = async (tx: Tx, slot: typeof upload.$inferSelect): Promise<void> => {
     if (slot.verifiedAt) return;
-    const bytes = await deps.store.read(slot.objectKey, slot.bytes);
+    const bytes = await deps.store.read(incomingKey(slot.id), slot.bytes);
     const reason = !bytes
       ? 'the file has not been uploaded'
       : bytes.length !== slot.bytes
@@ -222,11 +229,12 @@ export function buildApplication(deps: ApplicationDeps): Express {
           : sniffContentType(bytes) !== slot.contentType
             ? `the file is not a valid ${slot.contentType}`
             : undefined;
-    if (reason) {
+    if (reason || !bytes) {
       throw unprocessable('UPLOAD_NOT_VERIFIED', `Upload ${slot.id}: ${reason}`, [
         { uploadId: slot.id, reason },
       ]);
     }
+    await deps.store.put(slot.objectKey, bytes, slot.contentType);
     await tx.update(upload).set({ verifiedAt: clock.now() }).where(eq(upload.id, slot.id));
   };
 
@@ -473,8 +481,19 @@ export function buildApplication(deps: ApplicationDeps): Express {
             .returning();
           return created!;
         });
+        // A verified file is final: no upload URL is ever issued for it again.
+        if (slot.verifiedAt) {
+          res.status(201).json({
+            uploadId: slot.id,
+            url: null,
+            expiresAt: null,
+            alreadyUploaded: true,
+          });
+          return;
+        }
+        // The browser writes only to the slot's incoming key; the final key is written by verify().
         const url = await deps.store.presignPut(
-          slot.objectKey,
+          incomingKey(slot.id),
           slot.contentType,
           slot.bytes,
           UPLOAD_TTL_SECONDS,
@@ -483,7 +502,7 @@ export function buildApplication(deps: ApplicationDeps): Express {
           uploadId: slot.id,
           url,
           expiresAt: new Date(clock.nowMs() + UPLOAD_TTL_SECONDS * 1000).toISOString(),
-          alreadyUploaded: slot.verifiedAt !== null,
+          alreadyUploaded: false,
         });
       });
 

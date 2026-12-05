@@ -1,5 +1,5 @@
 {
-  "id": "426afe8c-3f33-4954-b7de-c54aee9c76f0",
+  "id": "f11ea24e-2e49-490b-acb7-b512acec562b",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -301,6 +301,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "failure_reason": {
+          "name": "failure_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "version": {
           "name": "version",
           "type": "bigint",
@@ -455,7 +461,7 @@
     "public.ledger_kind": {
       "name": "ledger_kind",
       "schema": "public",
-      "values": ["CHARGE", "DUPLICATE_CHARGE", "REFUND"]
+      "values": ["CHARGE", "DUPLICATE_CHARGE", "MISMATCHED_CHARGE", "REFUND"]
     },
     "public.obligation_kind": {
       "name": "obligation_kind",

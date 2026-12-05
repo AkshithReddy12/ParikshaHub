@@ -4,6 +4,7 @@ import {
   HealthRegistry,
   RedisClock,
   baseEnvSchema,
+  refuseLocalDefaults,
   closeServer,
   createDatabase,
   createLogger,
@@ -34,31 +35,34 @@ import { S3Store } from './storage.js';
 
 const key = z.string().min(32);
 
-const envSchema = baseEnvSchema.and(
-  z.object({
-    AMQP_URL: z.url({ protocol: /^amqps?$/ }),
-    INTERNAL_IDENTITY_SECRET: z.string().min(16),
-    /** 32-byte keys (64 hex characters or base64). The mobile key is shared with notification only. */
-    MOBILE_ENCRYPTION_KEY: key,
-    FIELD_ENCRYPTION_KEY: key,
-    EXAM_ID: z.string().min(1).default('EXAM-2026'),
-    /** Creates the demo exam's application window and document types if missing (local and demo only). */
-    SEED_DEMO_EXAM: z.stringbool().default(false),
-    S3_ENDPOINT: z.url(),
-    S3_PUBLIC_ENDPOINT: z.url(),
-    S3_REGION: z.string().default('us-east-1'),
-    S3_FORCE_PATH_STYLE: z.stringbool().default(true),
-    S3_ACCESS_KEY: z.string().min(1),
-    S3_SECRET_KEY: z.string().min(1),
-    S3_BUCKET_APPLICATION: z.string().default('ph-application'),
-    APPLICATION_QUEUE: z.string().default('application.events'),
-  }),
+export const applicationEnvSchema = refuseLocalDefaults(
+  baseEnvSchema.and(
+    z.object({
+      AMQP_URL: z.url({ protocol: /^amqps?$/ }),
+      INTERNAL_IDENTITY_SECRET: z.string().min(16),
+      /** 32-byte keys (64 hex characters or base64). The mobile key is shared with notification only. */
+      MOBILE_ENCRYPTION_KEY: key,
+      FIELD_ENCRYPTION_KEY: key,
+      EXAM_ID: z.string().min(1).default('EXAM-2026'),
+      /** Creates the demo exam's application window and document types if missing (local and demo only). */
+      SEED_DEMO_EXAM: z.stringbool().default(false),
+      S3_ENDPOINT: z.url(),
+      S3_PUBLIC_ENDPOINT: z.url(),
+      S3_REGION: z.string().default('us-east-1'),
+      S3_FORCE_PATH_STYLE: z.stringbool().default(true),
+      S3_ACCESS_KEY: z.string().min(1),
+      S3_SECRET_KEY: z.string().min(1),
+      S3_BUCKET_APPLICATION: z.string().default('ph-application'),
+      APPLICATION_QUEUE: z.string().default('application.events'),
+    }),
+  ),
+  ['INTERNAL_IDENTITY_SECRET', 'MOBILE_ENCRYPTION_KEY', 'FIELD_ENCRYPTION_KEY', 'S3_SECRET_KEY'],
 );
 
 const RETRY_DELAYS_MS = [5_000, 30_000, 300_000];
 
 export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Component> {
-  const config = loadConfig(envSchema, env);
+  const config = loadConfig(applicationEnvSchema, env);
   const logger = createLogger({ service: 'application', level: config.LOG_LEVEL });
   const database = createDatabase({
     ...loadServiceDbEnv('application', env),

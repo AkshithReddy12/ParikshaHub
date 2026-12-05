@@ -149,10 +149,18 @@ describe('Scenario 1: payment timeout and a late duplicate callback', () => {
     expect(order.status).toBe(201);
     const orderId = String(order.body.orderId);
     expect(String(order.body.redirectUrl)).toContain(`/checkout/${orderId}`);
+    // The checkout link carries the amount and its signature; the page's form posts both.
+    const link = new URL(String(order.body.redirectUrl));
+    expect(link.searchParams.get('amountPaise')).toBe('50000');
+    const edited = await fetch(
+      `${SIM}/checkout/${orderId}?amountPaise=100&sig=${link.searchParams.get('sig')}`,
+    );
+    expect(edited.status).toBe(400);
+    expect((await fetch(`${SIM}${link.pathname}${link.search}`)).status).toBe(200);
     const paid = await fetch(`${SIM}/checkout/${orderId}/pay`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ amountPaise: 50_000 }),
+      body: JSON.stringify({ amountPaise: 50_000, sig: link.searchParams.get('sig') }),
     });
     expect(paid.status).toBe(504);
     expect((await api(`/me/orders/${orderId}`, { headers: me })).body.status).toBe('PENDING');

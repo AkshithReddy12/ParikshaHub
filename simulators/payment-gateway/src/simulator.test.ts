@@ -1,4 +1,4 @@
-import { createLogger, verifyWebhook, ManualClock } from '@ph/platform';
+import { createLogger, ManualClock, signCheckout, verifyWebhook } from '@ph/platform';
 import { closeInjected, inject } from '@ph/platform/testing';
 import type { Express } from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,10 @@ import { buildSimulator } from './app.js';
 
 const SECRET = 'sim-secret';
 const NOW = Date.parse('2026-12-05T10:00:00Z');
+const signed = (orderId: string, amountPaise: number) => ({
+  amountPaise,
+  sig: signCheckout(SECRET, orderId, amountPaise),
+});
 
 function setup() {
   const sent: { body: string; headers: Record<string, string> }[] = [];
@@ -37,7 +41,7 @@ describe('payment gateway simulator', () => {
       inject(sim.app, {
         method: 'POST',
         url: '/checkout/o1/pay',
-        payload: { amountPaise: 50_000 },
+        payload: signed('o1', 50_000),
       });
     expect((await pay()).json()).toMatchObject({ orderId: 'o1', status: 'SUCCESS' });
     await pay();
@@ -69,7 +73,7 @@ describe('payment gateway simulator', () => {
     const res = await inject(sim.app, {
       method: 'POST',
       url: '/checkout/o2/pay',
-      payload: { amountPaise: 100 },
+      payload: signed('o2', 100),
     });
     expect(res.statusCode).toBe(504);
     expect(sent).toHaveLength(0);
@@ -108,7 +112,7 @@ describe('payment gateway simulator', () => {
         await inject(sim.app, {
           method: 'POST',
           url: '/checkout/o3/pay',
-          payload: { amountPaise: 1 },
+          payload: signed('o3', 1),
         })
       ).json(),
     ).toMatchObject({
@@ -126,5 +130,63 @@ describe('payment gateway simulator', () => {
     expect(
       (await inject(sim.app, { url: '/control/state' })).json<{ refunds: unknown[] }>().refunds,
     ).toHaveLength(1);
+  });
+
+  it('refuses a checkout whose amount was edited, and can be told to take a wrong amount', async () => {
+    const { sim, sent } = setup();
+    apps.push(sim);
+    const good = signed('o4', 50_000);
+    const page = await inject(sim.app, { url: `/checkout/o4?amountPaise=100&sig=${good.sig}` });
+    expect(page.statusCode).toBe(400);
+    expect(page.json()).toMatchObject({ error: { code: 'AMOUNT_TAMPERED' } });
+    const tampered = await inject(sim.app, {
+      method: 'POST',
+      url: '/checkout/o4/pay',
+      payload: { amountPaise: 100, sig: good.sig },
+    });
+    expect(tampered.statusCode).toBe(400);
+    expect((await inject(sim.app, { url: '/control/state' })).json()).toMatchObject({ orders: 0 });
+    expect(
+      (await inject(sim.app, { url: `/checkout/o4?amountPaise=50000&sig=${good.sig}` })).statusCode,
+    ).toBe(200);
+
+    // The fault: a gateway that takes another amount than the signed one.
+    await inject(sim.app, {
+      method: 'PUT',
+      url: '/control/faults',
+      payload: { chargeAmountPaise: 100 },
+    });
+    await inject(sim.app, { method: 'POST', url: '/checkout/o4/pay', payload: good });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(JSON.parse(sent[0]!.body)).toMatchObject({ orderId: 'o4', amountPaise: 100 });
+  });
+
+  it('keeps a refund PENDING while asked to, then confirms it on the next status query', async () => {
+    const { sim } = setup();
+    apps.push(sim);
+    await inject(sim.app, {
+      method: 'PUT',
+      url: '/control/faults',
+      payload: { refundPending: true },
+    });
+    const body = { refundId: 'r9', orderId: 'o9', amountPaise: 5 };
+    expect(
+      (await inject(sim.app, { method: 'POST', url: '/refunds', payload: body })).json(),
+    ).toEqual({
+      status: 'PENDING',
+      gatewayRefundId: 'rf_r9',
+    });
+    expect((await inject(sim.app, { url: '/refunds/r9' })).json()).toMatchObject({
+      status: 'PENDING',
+    });
+    await inject(sim.app, {
+      method: 'PUT',
+      url: '/control/faults',
+      payload: { refundPending: false },
+    });
+    expect((await inject(sim.app, { url: '/refunds/r9' })).json()).toMatchObject({
+      status: 'CONFIRMED',
+    });
+    expect((await inject(sim.app, { url: '/refunds/nope' })).statusCode).toBe(404);
   });
 });

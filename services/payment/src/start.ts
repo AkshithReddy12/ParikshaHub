@@ -3,6 +3,7 @@ import {
   HealthRegistry,
   RedisClock,
   baseEnvSchema,
+  refuseLocalDefaults,
   closeServer,
   createHttpApp,
   createDatabase,
@@ -28,35 +29,38 @@ import {
 } from '@ph/platform/events';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
-import { buildPayment, createObligation, queryOrderStatus, sendRefund } from './app.js';
+import { buildPayment, createObligation, queryOrderStatus, reconcileRefund } from './app.js';
 import { HttpPaymentGateway } from './gateway-client.js';
 import { Ledger, QUEUES } from './ledger.js';
 import { tables } from './schema.js';
 
-const envSchema = baseEnvSchema.and(
-  z.object({
-    AMQP_URL: z.url({ protocol: /^amqps?$/ }),
-    INTERNAL_IDENTITY_SECRET: z.string().min(16),
-    /** HMAC secret shared with the payment gateway for callbacks. */
-    GATEWAY_SIM_SECRET: z.string().min(16),
-    /** Server-to-server gateway API (status queries, refunds). */
-    PAYMENT_GATEWAY_URL: z.url(),
-    /** Where candidates are sent to pay. */
-    PAYMENT_GATEWAY_PUBLIC_URL: z.url(),
-    EXAM_FEE_PAISE: z.coerce.number().int().min(0).default(50_000),
-    FEE_WAIVER_CATEGORIES: z.string().default('SC,ST'),
-    ORDER_TTL_MINUTES: z.coerce.number().int().min(1).default(30),
-    STATUS_CHECK_AFTER_SECONDS: z.coerce.number().int().min(1).default(120),
-    LATE_CHECK_AFTER_MINUTES: z.coerce.number().int().min(1).default(120),
-    PAYMENT_QUEUE: z.string().default('payment.events'),
-  }),
+export const paymentEnvSchema = refuseLocalDefaults(
+  baseEnvSchema.and(
+    z.object({
+      AMQP_URL: z.url({ protocol: /^amqps?$/ }),
+      INTERNAL_IDENTITY_SECRET: z.string().min(16),
+      /** HMAC secret shared with the payment gateway for callbacks. */
+      GATEWAY_SIM_SECRET: z.string().min(16),
+      /** Server-to-server gateway API (status queries, refunds). */
+      PAYMENT_GATEWAY_URL: z.url(),
+      /** Where candidates are sent to pay. */
+      PAYMENT_GATEWAY_PUBLIC_URL: z.url(),
+      EXAM_FEE_PAISE: z.coerce.number().int().min(0).default(50_000),
+      FEE_WAIVER_CATEGORIES: z.string().default('SC,ST'),
+      ORDER_TTL_MINUTES: z.coerce.number().int().min(1).default(30),
+      STATUS_CHECK_AFTER_SECONDS: z.coerce.number().int().min(1).default(120),
+      LATE_CHECK_AFTER_MINUTES: z.coerce.number().int().min(1).default(120),
+      PAYMENT_QUEUE: z.string().default('payment.events'),
+    }),
+  ),
+  ['INTERNAL_IDENTITY_SECRET', 'GATEWAY_SIM_SECRET'],
 );
 
 const RETRY_DELAYS_MS = [5_000, 30_000, 300_000];
 
 /** Shared by both components: database, clock, broker, ledger. */
 async function foundations(env: NodeJS.ProcessEnv, name: string) {
-  const config = loadConfig(envSchema, env);
+  const config = loadConfig(paymentEnvSchema, env);
   const logger = createLogger({ service: name, level: config.LOG_LEVEL });
   const database = createDatabase({
     ...loadServiceDbEnv('payment', env),
@@ -218,7 +222,14 @@ export async function startReconciler(env: NodeJS.ProcessEnv = process.env): Pro
     clock: f.clock,
     logger: f.logger,
     prefetch: 10,
-    handler: sendRefund({ db: f.database.db, ledger: f.ledger, gateway, logger: f.logger }),
+    handler: reconcileRefund({
+      db: f.database.db,
+      clock: f.clock,
+      ledger: f.ledger,
+      gateway,
+      scheduler: f.scheduler,
+      logger: f.logger,
+    }),
   });
   const app = createHttpApp({ logger: f.logger, health: f.health }, () => undefined);
   const server = await listen(app, f.config.PORT);

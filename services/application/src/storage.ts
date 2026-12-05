@@ -12,6 +12,8 @@ export interface ObjectStore {
   ): Promise<string>;
   /** The object's bytes, or undefined if it does not exist (or is larger than `maxBytes`). */
   read(key: string, maxBytes: number): Promise<Buffer | undefined>;
+  /** Writes an object from this service (never from a browser). */
+  put(key: string, bytes: Buffer, contentType: string): Promise<void>;
 }
 
 export interface S3StoreOptions {
@@ -55,6 +57,18 @@ export class S3Store implements ObjectStore {
       expiresIn,
       signableHeaders: new Set(['content-type', 'content-length']),
     });
+  }
+
+  async put(key: string, bytes: Buffer, contentType: string): Promise<void> {
+    await this.#internal.send(
+      new PutObjectCommand({
+        Bucket: this.#bucket,
+        Key: key,
+        Body: bytes,
+        ContentType: contentType,
+        ContentLength: bytes.length,
+      }),
+    );
   }
 
   async read(key: string, maxBytes: number): Promise<Buffer | undefined> {

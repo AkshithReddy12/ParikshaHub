@@ -14,13 +14,22 @@ export interface PaymentGatewayClient {
     orderId: string,
     amountPaise: number,
   ): Promise<{ status: 'CONFIRMED' | 'PENDING'; gatewayRefundId: string }>;
+  /** The gateway's view of a refund sent earlier. NOT_FOUND: it never arrived (send it again). */
+  refundStatus(
+    refundId: string,
+  ): Promise<{ status: 'CONFIRMED' | 'PENDING' | 'NOT_FOUND'; gatewayRefundId?: string }>;
 }
 
-const statusAnswer = z.object({
-  status: z.enum(['PENDING', 'SUCCESS', 'FAILED', 'NOT_FOUND']),
-  gatewayRef: z.string().optional(),
-  amountPaise: z.number().int().optional(),
-});
+const statusAnswer = z
+  .object({
+    status: z.enum(['PENDING', 'SUCCESS', 'FAILED', 'NOT_FOUND']),
+    gatewayRef: z.string().optional(),
+    amountPaise: z.number().int().optional(),
+  })
+  // What was taken decides the charge: a success without an amount is not an answer.
+  .refine((a) => a.status !== 'SUCCESS' || a.amountPaise !== undefined, {
+    message: 'a SUCCESS answer must carry amountPaise',
+  });
 const refundAnswer = z.object({
   status: z.enum(['CONFIRMED', 'PENDING']),
   gatewayRefundId: z.string(),
@@ -51,6 +60,15 @@ export class HttpPaymentGateway implements PaymentGatewayClient {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) throw new Error(`gateway refund answered ${res.status}`);
+    return refundAnswer.parse(await res.json());
+  }
+
+  async refundStatus(refundId: string) {
+    const res = await this.fetchImpl(`${this.baseUrl}/refunds/${encodeURIComponent(refundId)}`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (res.status === 404) return { status: 'NOT_FOUND' as const };
+    if (!res.ok) throw new Error(`gateway refund status answered ${res.status}`);
     return refundAnswer.parse(await res.json());
   }
 }

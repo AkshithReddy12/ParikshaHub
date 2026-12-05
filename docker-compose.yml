@@ -16,6 +16,8 @@ x-app-env: &app-env
   NODE_ENV: development
   LOG_LEVEL: ${LOG_LEVEL:-info}
   TEST_CONTROL_ENABLED: ${TEST_CONTROL_ENABLED:-true}
+  # true on a deployment: every service then refuses the local default secrets below.
+  DEPLOYED: ${DEPLOYED:-false}
   REDIS_URL: redis://redis:6379
   AMQP_URL: amqp://${RABBITMQ_DEFAULT_USER:-ph}:${RABBITMQ_DEFAULT_PASS:-ph_local_only}@rabbitmq:5672
   INTERNAL_IDENTITY_SECRET: ${INTERNAL_IDENTITY_SECRET:-local-internal-identity-secret}

@@ -27,7 +27,14 @@ import { buildSimulator, type Simulator } from '@ph/sim-payment-gateway';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Express } from 'express';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { buildPayment, createObligation, queryOrderStatus, sendRefund } from './app.js';
+import {
+  MAX_QUERY_ATTEMPTS,
+  REFUND_LADDER_MS,
+  buildPayment,
+  createObligation,
+  queryOrderStatus,
+  reconcileRefund,
+} from './app.js';
 import { HttpPaymentGateway } from './gateway-client.js';
 import { Ledger } from './ledger.js';
 import {
@@ -92,12 +99,19 @@ describe('payment (needs the Postgres container)', () => {
       headers: { ...headers, 'idempotency-key': key },
     });
 
-  const payAtGateway = (orderId: string) =>
-    fetch(`${simUrl}/checkout/${orderId}/pay`, {
+  /** What the checkout page's form posts: the amount and its signature, taken from the order's redirect URL. */
+  const payAtGateway = (order: { orderId: string; redirectUrl: string }, amountPaise?: number) => {
+    const link = new URL(order.redirectUrl);
+    return fetch(`${simUrl}/checkout/${order.orderId}/pay`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ amountPaise: 50_000 }),
+      body: JSON.stringify({
+        amountPaise: amountPaise ?? Number(link.searchParams.get('amountPaise')),
+        sig: link.searchParams.get('sig'),
+      }),
     });
+  };
+  type OrderBody = { orderId: string; redirectUrl: string };
 
   const setFaults = (faults: object) =>
     fetch(`${simUrl}/control/faults`, {
@@ -151,8 +165,8 @@ describe('payment (needs the Postgres container)', () => {
     const gateway = new HttpPaymentGateway(simUrl, 500);
     for (const job of jobs.rows) {
       const handler =
-        job.event_type === 'SendRefund'
-          ? sendRefund({ db: database.db, ledger, gateway, logger })
+        job.event_type === 'SendRefund' || job.event_type === 'QueryRefundStatus'
+          ? reconcileRefund({ db: database.db, clock, ledger, gateway, scheduler, logger })
           : queryOrderStatus({
               db: database.db,
               clock,
@@ -257,7 +271,7 @@ describe('payment (needs the Postgres container)', () => {
 
     // The candidate pays; the gateway times out and its callbacks are delayed. Two distinct success reports exist.
     await setFaults({ timeout: true, duplicateCallbacks: 1 });
-    expect((await payAtGateway(order.orderId)).status).toBe(504);
+    expect((await payAtGateway(order)).status).toBe(504);
     // A timeout is neither success nor failure (FR-PAY-007).
     const afterTimeout = await inject(payment, { url: `/me/orders/${order.orderId}`, headers });
     expect(afterTimeout.json()).toMatchObject({ status: 'PENDING' });
@@ -333,17 +347,16 @@ describe('payment (needs the Postgres container)', () => {
 
     // The refund job runs (twice, as a redelivery would): refunded exactly once, one net charge.
     await runDueJobs();
-    const job = (
-      await database.db
-        .select()
-        .from(outbox)
-        .where(and(eq(outbox.eventType, 'SendRefund'), eq(outbox.aggregateId, mine[0]!.id)))
-    )[0]!;
     await run(
-      sendRefund({ db: database.db, ledger, gateway: new HttpPaymentGateway(simUrl), logger }),
-      {
-        payload: job.payload,
-      },
+      reconcileRefund({
+        db: database.db,
+        clock,
+        ledger,
+        gateway: new HttpPaymentGateway(simUrl),
+        scheduler,
+        logger,
+      }),
+      { type: 'SendRefund', payload: { refundId: mine[0]!.id, attempt: 1 } },
     );
     const [r] = await database.db.select().from(refund).where(eq(refund.id, mine[0]!.id));
     expect(r?.status).toBe('CONFIRMED');
@@ -364,9 +377,10 @@ describe('payment (needs the Postgres container)', () => {
 
   it('turns a status query success into the charge when no callback ever comes, and retries a silent gateway', async () => {
     const { fee, headers } = await candidateWithFee();
-    const order = (await startOrder(headers, fee.id)).json<{ orderId: string }>().orderId;
+    const created = (await startOrder(headers, fee.id)).json<OrderBody>();
+    const order = created.orderId;
     await setFaults({ holdCallbacks: true, statusQueryTimeout: true });
-    await payAtGateway(order);
+    await payAtGateway(created);
     clock.advance(2 * 60_000);
     // The gateway does not answer the query: still PENDING, and another query is scheduled.
     await runDueJobs();
@@ -435,7 +449,7 @@ describe('payment (needs the Postgres container)', () => {
     expect(await cause(sql`DELETE FROM ledger_entry`)).toMatch(/append-only/);
   });
 
-  it('replays an order request with the same Idempotency-Key, hides other candidates’ orders, and checks the amount', async () => {
+  it('replays an order request with the same Idempotency-Key, and hides other candidates’ orders', async () => {
     const { fee, headers } = await candidateWithFee();
     const key = randomUUID();
     const first = await startOrder(headers, fee.id, key);
@@ -453,14 +467,170 @@ describe('payment (needs the Postgres container)', () => {
       (await inject(payment, { url: `/me/orders/${orderId}`, headers: other.headers })).statusCode,
     ).toBe(404);
     expect((await startOrder(other.headers, fee.id)).statusCode).toBe(404);
+  });
 
-    const wrong = await callback({
-      gatewayEventId: `gev_${randomUUID()}`,
-      orderId,
-      status: 'SUCCESS',
-      amountPaise: 1,
+  const orderRow = async (orderId: string) =>
+    (await database.db.select().from(paymentOrder).where(eq(paymentOrder.id, orderId)))[0]!;
+  const refundsOf = (orderId: string) =>
+    database.db.select().from(refund).where(eq(refund.orderId, orderId));
+
+  it('refuses an edited checkout amount; a wrong amount taken anyway fails the order, is refunded once, and the candidate can pay again', async () => {
+    const { fee, headers } = await candidateWithFee();
+    const first = (await startOrder(headers, fee.id)).json<OrderBody>();
+    // The candidate edits ?amountPaise= to ₹1: the gateway refuses the checkout, nothing is taken.
+    const tampered = await payAtGateway(first, 100);
+    expect(tampered.status).toBe(400);
+    expect(await tampered.json()).toMatchObject({ error: { code: 'AMOUNT_TAMPERED' } });
+
+    // A gateway fault takes ₹1 anyway and reports it.
+    await setFaults({ chargeAmountPaise: 100, duplicateCallbacks: 1 });
+    expect((await payAtGateway(first)).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 200));
+    const outcomes = (
+      await database.db.select().from(gatewayEvent).where(eq(gatewayEvent.orderId, first.orderId))
+    ).map((e) => e.outcome);
+    // The second report of the same wrong charge changes nothing.
+    expect(outcomes.sort()).toEqual(['AMOUNT_MISMATCH', 'NO_CHANGE']);
+    expect(await orderRow(first.orderId)).toMatchObject({
+      status: 'FAILED',
+      failureReason: 'AMOUNT_MISMATCH',
     });
-    expect(wrong.json()).toMatchObject({ outcome: 'AMOUNT_MISMATCH' });
+    const [still] = await database.db
+      .select()
+      .from(feeObligation)
+      .where(eq(feeObligation.id, fee.id));
+    expect(still?.status).toBe('DUE');
+    expect(await count('ledger', fee.id, 'MISMATCHED_CHARGE')).toBe(1);
+    expect(await count('ledger', fee.id, 'CHARGE')).toBe(0);
+    expect(await refundsOf(first.orderId)).toEqual([
+      expect.objectContaining({
+        sourceType: 'AMOUNT_MISMATCH',
+        amountPaise: 100,
+        status: 'REQUESTED',
+      }),
+    ]);
+    expect(
+      await database.db
+        .select()
+        .from(outbox)
+        .where(
+          and(eq(outbox.eventType, 'PaymentAmountMismatch'), eq(outbox.aggregateId, first.orderId)),
+        ),
+    ).toHaveLength(1);
+    // No order is left open, so the candidate is not locked out.
+    const fees = await inject(payment, { url: '/me/fees', headers });
+    expect(fees.json()).toEqual([expect.objectContaining({ status: 'DUE', openOrderId: null })]);
+
+    // The refund runs on the platform clock: ₹1 back, once.
+    await runDueJobs();
+    expect((await refundsOf(first.orderId))[0]?.status).toBe('CONFIRMED');
+    expect(await count('ledger', fee.id, 'REFUND')).toBe(1);
+
+    // Paying again works.
+    await setFaults({ chargeAmountPaise: null, duplicateCallbacks: 0 });
+    const second = await startOrder(headers, fee.id);
+    expect(second.statusCode).toBe(201);
+    expect((await payAtGateway(second.json<OrderBody>())).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 200));
+    const [paid] = await database.db
+      .select()
+      .from(feeObligation)
+      .where(eq(feeObligation.id, fee.id));
+    expect(paid?.status).toBe('PAID');
+    const net = await database.db.execute<{ net: string }>(
+      sql`SELECT sum(amount_paise) AS net FROM ledger_entry WHERE obligation_id = ${fee.id}`,
+    );
+    expect(Number(net.rows[0]!.net)).toBe(50_000);
+
+    // A callback without the amount taken is refused, not stored.
+    const noAmount = await callback({
+      gatewayEventId: 'gev_no_amount',
+      orderId: second.json<OrderBody>().orderId,
+      status: 'SUCCESS',
+    });
+    expect(noAmount.statusCode).toBe(422);
+    expect(
+      await database.db
+        .select()
+        .from(gatewayEvent)
+        .where(eq(gatewayEvent.gatewayEventId, 'gev_no_amount')),
+    ).toEqual([]);
+  });
+
+  it('after expiry, keeps backing off for a silent gateway, then fails the order with an alert instead of polling forever', async () => {
+    const { fee, headers } = await candidateWithFee();
+    const order = (await startOrder(headers, fee.id)).json<OrderBody>();
+    await setFaults({ holdCallbacks: true, statusQueryTimeout: true });
+    await payAtGateway(order);
+    // Three and a half hours, a minute at a time.
+    for (let minute = 0; minute < 210; minute += 1) {
+      clock.advance(60_000);
+      await runDueJobs();
+    }
+    const released = await database.db.execute<{ n: string }>(
+      sql`SELECT count(*) AS n FROM scheduled_job
+          WHERE dedup_key LIKE ${`reconcile:order:${order.orderId}:%`} AND dedup_key NOT LIKE '%:late'
+            AND released_at IS NOT NULL`,
+    );
+    const queries = Number(released.rows[0]!.n);
+    // 2, 4, 8 min, at expiry (30), then every 30 min to expiry + 2 h: a handful, never one a second.
+    expect(queries).toBeGreaterThanOrEqual(5);
+    expect(queries).toBeLessThanOrEqual(MAX_QUERY_ATTEMPTS);
+    expect(await orderRow(order.orderId)).toMatchObject({
+      status: 'FAILED',
+      failureReason: 'NO_ANSWER',
+    });
     expect(await count('ledger', fee.id)).toBe(0);
+    // A late success still counts: one more query is scheduled for it, and the held callback charges the fee.
+    expect(
+      await database.db
+        .select()
+        .from(scheduledJob)
+        .where(eq(scheduledJob.dedupKey, `reconcile:order:${order.orderId}:late`)),
+    ).toHaveLength(1);
+    await sim.release();
+    expect(await count('ledger', fee.id, 'CHARGE')).toBe(1);
+  });
+
+  it('keeps a pending refund going on the platform clock (no dead-lettering), and stops with an alert after ~72 h', async () => {
+    await setFaults({ chargeAmountPaise: 100, refundPending: true });
+    const pending: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const { headers, fee } = await candidateWithFee();
+      const order = (await startOrder(headers, fee.id)).json<OrderBody>();
+      await payAtGateway(order);
+      pending.push(order.orderId);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    const [keep, giveUp] = pending as [string, string];
+
+    // Sent, accepted as PENDING, then asked about along the ladder.
+    await runDueJobs();
+    for (const delay of REFUND_LADDER_MS.slice(0, 4)) {
+      expect((await refundsOf(keep))[0]?.status).toBe('SENT');
+      clock.advance(delay);
+      expect(await runDueJobs()).toContain('QueryRefundStatus');
+    }
+    // The first refund settles at the gateway (the other stays pending): confirmed once at its next query.
+    const [first] = await refundsOf(keep);
+    expect(await count('ledger', (await orderRow(keep)).obligationId, 'REFUND')).toBe(0);
+    await setFaults({ refundPending: false });
+    await fetch(`${simUrl}/refunds/${first!.id}`);
+    await setFaults({ refundPending: true });
+    clock.advance(REFUND_LADDER_MS[4]);
+    await runDueJobs();
+    expect((await refundsOf(keep))[0]?.status).toBe('CONFIRMED');
+    expect(await count('ledger', (await orderRow(keep)).obligationId, 'REFUND')).toBe(1);
+
+    // The other never settles: it keeps going for ~72 h, then stops (no job left), still SENT.
+    for (const delay of REFUND_LADDER_MS.slice(5)) {
+      clock.advance(delay);
+      await runDueJobs();
+    }
+    clock.advance(24 * 60 * 60_000);
+    expect(await runDueJobs()).toEqual([]);
+    const [stuck] = await refundsOf(giveUp);
+    expect(stuck).toMatchObject({ status: 'SENT', attempts: REFUND_LADDER_MS.length + 1 });
+    expect(await count('ledger', (await orderRow(giveUp)).obligationId, 'REFUND')).toBe(0);
   });
 });

@@ -6,6 +6,7 @@ import {
   notFound,
   requireIdempotencyKey,
   requireIdentity,
+  signCheckout,
   systemClock,
   verifyWebhook,
   type Clock,
@@ -18,7 +19,7 @@ import express, { type Express, type Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { PaymentGatewayClient } from './gateway-client.js';
-import { QUEUES, type Ledger, type PaymentDb } from './ledger.js';
+import { QUEUES, refundJobKey, type Ledger, type PaymentDb } from './ledger.js';
 import { feeObligation, paymentOrder, refund } from './schema.js';
 
 export interface PaymentSettings {
@@ -57,18 +58,22 @@ const callbackBody = z.object({
   orderId: z.uuid(),
   gatewayRef: z.string().max(200).optional(),
   status: z.enum(['SUCCESS', 'FAILED']),
-  amountPaise: z.number().int().optional(),
+  // Required: the charge is decided on what the gateway took, not on what the order asked for.
+  amountPaise: z.number().int().min(0),
 });
 
 type OrderRow = typeof paymentOrder.$inferSelect;
 
-const orderView = (order: OrderRow, settings: PaymentSettings) => ({
+const orderView = (order: OrderRow, settings: PaymentSettings, checkoutSecret: string) => ({
   orderId: order.id,
   obligationId: order.obligationId,
   amountPaise: order.amountPaise,
   // PENDING until the gateway confirms either way: a timeout is never reported as an outcome (FR-PAY-007).
   status: order.status,
-  redirectUrl: `${settings.gatewayPublicUrl}/checkout/${order.id}?amountPaise=${order.amountPaise}`,
+  // The amount is signed, so editing it in the browser makes the gateway refuse the checkout.
+  redirectUrl:
+    `${settings.gatewayPublicUrl}/checkout/${order.id}?amountPaise=${order.amountPaise}` +
+    `&sig=${signCheckout(checkoutSecret, order.id, order.amountPaise)}`,
   expiresAt: order.expiresAt.toISOString(),
 });
 
@@ -179,7 +184,7 @@ export function buildPayment(deps: PaymentDeps): Express {
                 payload: { orderId: order!.id, attempt: 1 },
                 dueAt: new Date(now + settings.statusCheckAfterMs),
               });
-              return { statusCode: 201, body: orderView(order!, settings) };
+              return { statusCode: 201, body: orderView(order!, settings, deps.callbackSecret) };
             },
           ),
         );
@@ -198,7 +203,7 @@ export function buildPayment(deps: PaymentDeps): Express {
             and(eq(paymentOrder.id, orderId.data), eq(feeObligation.candidateId, candidateId)),
           );
         if (!row) throw notFound();
-        res.json(orderView(row.order, settings));
+        res.json(orderView(row.order, settings, deps.callbackSecret));
       });
 
       // The gateway's callback: HMAC over the raw body, verified before anything is parsed or stored.
@@ -285,11 +290,16 @@ const queryJob = z.object({
   attempt: z.union([z.number().int().min(1), z.literal('late')]),
 });
 const MAX_BACKOFF_MS = 30 * 60_000;
+/** After expiry, keep asking a gateway that has not decided (or does not answer) for this long, then give up. */
+export const EXPIRY_GRACE_MS = 2 * 60 * 60_000;
+/** Hard cap on status queries for one order, whatever the clock does. */
+export const MAX_QUERY_ATTEMPTS = 12;
 
 /**
  * QueryOrderStatus: asks the gateway about an order (FR-PAY-008). Success or failure goes through the same ledger
- * as callbacks; still pending (or a gateway that does not answer) → ask again later with back-off; not found after
- * the order expired → FAILED. A `late` query is the one extra check after a failure.
+ * as callbacks. Still pending, or no answer → ask again with capped back-off. Not found after expiry → FAILED
+ * (EXPIRED). Still undecided after expiry + grace, or after MAX_QUERY_ATTEMPTS → FAILED (NO_ANSWER), with an alert;
+ * a late success still counts (D-13), and the ledger schedules one more `late` query for it.
  */
 export const queryOrderStatus =
   (deps: {
@@ -338,24 +348,37 @@ export const queryOrderStatus =
       return;
     }
     if (job.attempt === 'late') return;
-    if (answer?.status === 'NOT_FOUND' && deps.clock.nowMs() >= order.expiresAt.getTime()) {
-      // Expired and the gateway never saw it: the candidate never paid (FR-PAY-004).
-      await deps.ledger.apply({
-        gatewayEventId: `query:${order.id}:EXPIRED`,
+    const now = deps.clock.nowMs();
+    const expiresAt = order.expiresAt.getTime();
+    const giveUp = (reason: 'EXPIRED' | 'NO_ANSWER', raw: object) =>
+      deps.ledger.apply({
+        gatewayEventId: `query:${order.id}:${reason}`,
         orderId: order.id,
         kind: 'STATUS_QUERY',
         status: 'FAILED',
-        raw: { reason: 'expired, not found at gateway' },
+        failureReason: reason,
+        raw,
       });
+    if (answer?.status === 'NOT_FOUND' && now >= expiresAt) {
+      // Expired and the gateway never saw it: the candidate never paid (FR-PAY-004).
+      await giveUp('EXPIRED', { reason: 'expired, not found at gateway' });
       return;
     }
     const next = job.attempt + 1;
+    if (now >= expiresAt + EXPIRY_GRACE_MS || next > MAX_QUERY_ATTEMPTS) {
+      deps.logger.error(
+        { orderId: order.id, attempts: job.attempt, lastAnswer: answer?.status ?? 'none' },
+        'ALERT: gateway never decided this order; marked FAILED, a late success will still count',
+      );
+      await giveUp('NO_ANSWER', {
+        reason: 'no decision from the gateway',
+        lastAnswer: answer ?? null,
+      });
+      return;
+    }
     const backoff = Math.min(deps.statusCheckAfterMs * 2 ** (job.attempt - 1), MAX_BACKOFF_MS);
-    // Never wait past expiry to decide an order the gateway has not seen.
-    const dueAt = Math.min(
-      deps.clock.nowMs() + backoff,
-      Math.max(order.expiresAt.getTime(), deps.clock.nowMs() + 1000),
-    );
+    // Before expiry, ask again by expiry at the latest; after it, keep the back-off (never a tight loop).
+    const dueAt = now < expiresAt ? Math.min(now + backoff, expiresAt) : now + backoff;
     await deps.scheduler.schedule(tx, {
       jobType: 'QueryOrderStatus',
       queue: QUEUES.reconcile,
@@ -365,36 +388,95 @@ export const queryOrderStatus =
     });
   };
 
-/** SendRefund: asks the gateway to refund (idempotent by refund id) and records the confirmation once. */
-export const sendRefund =
+/**
+ * Delay before each further refund attempt, on the platform clock: about 71 hours in all (I-2). After the last one
+ * the refund stays FAILED_RETRYABLE / SENT and an alert is logged for finance to follow up.
+ */
+export const REFUND_LADDER_MS = [
+  60_000,
+  5 * 60_000,
+  15 * 60_000,
+  60 * 60_000,
+  2 * 60 * 60_000,
+  4 * 60 * 60_000,
+  8 * 60 * 60_000,
+  12 * 60 * 60_000,
+  12 * 60 * 60_000,
+  12 * 60 * 60_000,
+  12 * 60 * 60_000,
+  8 * 60 * 60_000,
+] as const;
+
+const refundJob = z.object({
+  refundId: z.uuid(),
+  attempt: z.number().int().min(1).default(1),
+});
+
+/**
+ * SendRefund / QueryRefundStatus (queue refund.reconcile): sends the refund (idempotent by refund id at the gateway)
+ * or asks about one the gateway accepted as PENDING, and records the confirmation once. Every next step is a
+ * scheduled job on the platform clock, never a broker retry, so a slow gateway cannot dead-letter a refund.
+ */
+export const reconcileRefund =
   (deps: {
     db: PaymentDb;
+    clock: Clock;
     ledger: Ledger;
     gateway: PaymentGatewayClient;
+    scheduler: Scheduler;
     logger: Logger;
   }): Handler =>
-  async (envelope) => {
-    const { refundId } = z.object({ refundId: z.uuid() }).parse(envelope.payload);
+  async (envelope, { tx }) => {
+    const { refundId, attempt } = refundJob.parse(envelope.payload);
     const [r] = await deps.db.select().from(refund).where(eq(refund.id, refundId));
     if (!r || r.status === 'CONFIRMED') return;
-    let answer;
+    let answer:
+      { status: 'CONFIRMED' | 'PENDING' | 'NOT_FOUND'; gatewayRefundId?: string } | undefined;
     try {
-      answer = await deps.gateway.refund(r.id, r.orderId, r.amountPaise);
+      answer =
+        envelope.type === 'QueryRefundStatus'
+          ? await deps.gateway.refundStatus(r.id)
+          : await deps.gateway.refund(r.id, r.orderId, r.amountPaise);
     } catch (err) {
-      await deps.db
-        .update(refund)
-        .set({ status: 'FAILED_RETRYABLE', attempts: r.attempts + 1 })
-        .where(eq(refund.id, r.id));
-      throw err; // retry ladder; the gateway dedups by refund id
+      deps.logger.warn(
+        { err, refundId: r.id, attempt },
+        'gateway refund call failed; will try again',
+      );
     }
-    if (answer.status === 'CONFIRMED') {
+    if (answer?.status === 'CONFIRMED' && answer.gatewayRefundId) {
       await deps.ledger.confirmRefund(r.id, answer.gatewayRefundId);
-      deps.logger.info({ refundId: r.id, orderId: r.orderId }, 'duplicate charge refunded');
-    } else {
-      await deps.db
-        .update(refund)
-        .set({ status: 'SENT', attempts: r.attempts + 1 })
-        .where(eq(refund.id, r.id));
-      throw new Error('refund accepted but not yet confirmed; checking again');
+      deps.logger.info(
+        { refundId: r.id, orderId: r.orderId, sourceType: r.sourceType },
+        'refund confirmed',
+      );
+      return;
     }
+    await tx
+      .update(refund)
+      .set({
+        status: answer?.status === 'PENDING' ? 'SENT' : 'FAILED_RETRYABLE',
+        attempts: r.attempts + 1,
+      })
+      .where(eq(refund.id, r.id));
+    const delay = REFUND_LADDER_MS[attempt - 1];
+    if (delay === undefined) {
+      deps.logger.error(
+        {
+          refundId: r.id,
+          orderId: r.orderId,
+          attempts: attempt,
+          lastAnswer: answer?.status ?? 'none',
+        },
+        'ALERT: refund still not confirmed after the retry ladder (~72 h); needs a person',
+      );
+      return;
+    }
+    // Accepted but pending → ask about it; failed or unknown at the gateway → send it again (same refund id).
+    await deps.scheduler.schedule(tx, {
+      jobType: answer?.status === 'PENDING' ? 'QueryRefundStatus' : 'SendRefund',
+      queue: QUEUES.refunds,
+      dedupKey: refundJobKey(r.id, attempt + 1),
+      payload: { refundId: r.id, attempt: attempt + 1 },
+      dueAt: new Date(deps.clock.nowMs() + delay),
+    });
   };

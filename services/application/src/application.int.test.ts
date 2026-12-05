@@ -37,6 +37,17 @@ describe('application (needs the Postgres and object store containers)', () => {
   let testDb: TestDatabase;
   let database: Database<typeof tables>;
   let app: Express;
+  /** The presigned URL each upload was given, to try reusing it later. */
+  const urls = new Map<string, string>();
+  const store = new S3Store({
+    endpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
+    publicEndpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
+    region: 'us-east-1',
+    forcePathStyle: true,
+    accessKeyId: process.env.S3_ACCESS_KEY ?? 'ph_application_local',
+    secretAccessKey: process.env.S3_SECRET_KEY ?? 'ph_application_local_secret',
+    bucket: process.env.S3_BUCKET_APPLICATION ?? 'ph-application',
+  });
   const clock = new ManualClock('2026-12-05T10:00:00Z');
 
   const candidate = () =>
@@ -59,6 +70,7 @@ describe('application (needs the Postgres and object store containers)', () => {
     });
     expect(slot.statusCode).toBe(201);
     const { uploadId, url } = slot.json<{ uploadId: string; url: string }>();
+    urls.set(uploadId, url);
     const put = await fetch(url, { method: 'PUT', headers: { 'content-type': contentType }, body });
     expect(put.status).toBe(200);
     return uploadId;
@@ -126,15 +138,7 @@ describe('application (needs the Postgres and object store containers)', () => {
       logger: createLogger({ service: 'application-test', level: 'silent' }),
       identitySecret: SECRET,
       outbox: new Outbox({ producer: 'application', clock }),
-      store: new S3Store({
-        endpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
-        publicEndpoint: process.env.S3_ENDPOINT ?? 'http://localhost:8333',
-        region: 'us-east-1',
-        forcePathStyle: true,
-        accessKeyId: process.env.S3_ACCESS_KEY ?? 'ph_application_local',
-        secretAccessKey: process.env.S3_SECRET_KEY ?? 'ph_application_local_secret',
-        bucket: process.env.S3_BUCKET_APPLICATION ?? 'ph-application',
-      }),
+      store,
       mobileCipher,
       idCipher,
       examId: EXAM,
@@ -285,6 +289,65 @@ describe('application (needs the Postgres and object store containers)', () => {
       (await submit(headers, form(photo, signature, { category: 'SC', feeWaiverClaimed: true })))
         .statusCode,
     ).toBe(201);
+  });
+
+  it('never lets a verified file change: no new upload URL for it, and an old URL cannot touch the final object', async () => {
+    const headers = candidate();
+    const original = png(`photo ${randomUUID()}`);
+    const photo = await upload(headers, 'PHOTO', original, 'image/png');
+    const oldUrl = urls.get(photo)!;
+    // Uploads land on an incoming key, never on the final one.
+    expect(new URL(oldUrl).pathname).toContain(`/incoming/${photo}`);
+    const signature = await upload(headers, 'SIGNATURE', png(`sig ${randomUUID()}`), 'image/png');
+    for (const docType of ['MARKS_10TH', 'PHOTO_ID']) {
+      const uploadId = await upload(
+        headers,
+        'DOCUMENT',
+        pdf(`${docType} ${randomUUID()}`),
+        'application/pdf',
+        docType,
+      );
+      await inject(app, {
+        method: 'POST',
+        url: '/me/documents',
+        headers,
+        payload: { docType, uploadId },
+      });
+    }
+    const submitted = await submit(headers, form(photo, signature));
+    expect(submitted.statusCode).toBe(201);
+    const finalKey = `photos/${submitted.json<{ applicationId: string }>().applicationId}/v1.png`;
+    expect(sha((await store.read(finalKey, 1_000_000))!)).toBe(sha(original));
+
+    // Asking for the same file again gives no URL.
+    const again = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: {
+        purpose: 'PHOTO',
+        contentType: 'image/png',
+        bytes: original.length,
+        sha256: sha(original),
+      },
+    });
+    expect(again.json()).toEqual({
+      uploadId: photo,
+      url: null,
+      expiresAt: null,
+      alreadyUploaded: true,
+    });
+
+    // The old URL (still within its 15 minutes) writes other bytes of the same size: the final photo is unchanged.
+    const swapped = Buffer.from(original);
+    swapped[swapped.length - 1] = swapped[swapped.length - 1]! ^ 0xff;
+    const put = await fetch(oldUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'image/png' },
+      body: swapped,
+    });
+    expect(put.status).toBe(200);
+    expect(sha((await store.read(finalKey, 1_000_000))!)).toBe(sha(original));
   });
 
   it('closes on the platform clock after the deadline', async () => {

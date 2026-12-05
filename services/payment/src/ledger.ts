@@ -20,6 +20,8 @@ export const QUEUES = {
   refunds: 'refund.reconcile',
 } as const;
 
+export const refundJobKey = (refundId: string, attempt: number) => `refund:${refundId}:${attempt}`;
+
 /** A gateway report: a signed callback, or the answer to a status query. */
 export interface GatewayReport {
   readonly gatewayEventId: string;
@@ -27,7 +29,10 @@ export interface GatewayReport {
   readonly kind: 'CALLBACK' | 'STATUS_QUERY';
   readonly status: 'SUCCESS' | 'FAILED';
   readonly gatewayRef?: string | undefined;
+  /** What the gateway took; required on a SUCCESS report. */
   readonly amountPaise?: number | undefined;
+  /** For a FAILED report this service makes itself: EXPIRED or NO_ANSWER. */
+  readonly failureReason?: 'EXPIRED' | 'NO_ANSWER' | undefined;
   readonly raw: unknown;
 }
 
@@ -104,8 +109,41 @@ export class Ledger {
       // Stored with its outcome; a conflict means this gateway event was already processed (INV 1).
       if ((await record(result)).length === 0) return 'ALREADY_PROCESSED';
 
-      if (result === 'FAILED') {
-        await this.#setOrder(tx, order, 'FAILED', report, now);
+      if (result === 'AMOUNT_MISMATCH') {
+        // The gateway took a different amount than the order asked for (a tampered checkout, or a gateway fault).
+        // The order fails for good, so the candidate can pay again; what was taken is recorded and refunded once.
+        const taken = report.amountPaise!;
+        await this.#setOrder(tx, order, 'FAILED', report, now, 'AMOUNT_MISMATCH');
+        await tx.insert(ledgerEntry).values({
+          id: randomUUID(),
+          obligationId: obligation.id,
+          orderId: order.id,
+          kind: 'MISMATCHED_CHARGE',
+          amountPaise: taken,
+          at: now,
+        });
+        await this.o.outbox.add(tx, {
+          type: 'PaymentAmountMismatch',
+          schemaVersion: '1.0',
+          aggregate: { type: 'PaymentOrder', id: order.id, version: order.version + 1 },
+          payload: {
+            obligationId: obligation.id,
+            orderId: order.id,
+            expectedPaise: order.amountPaise,
+            takenPaise: taken,
+            via: report.kind,
+          },
+        });
+        await this.#requestRefund(tx, 'AMOUNT_MISMATCH', order.id, taken, now);
+      } else if (result === 'FAILED') {
+        await this.#setOrder(
+          tx,
+          order,
+          'FAILED',
+          report,
+          now,
+          report.failureReason ?? 'GATEWAY_FAILED',
+        );
         // A late success is still possible: ask once more later (FR-PAY-008).
         await this.o.scheduler.schedule(tx, {
           jobType: 'QueryOrderStatus',
@@ -154,15 +192,6 @@ export class Ledger {
           amountPaise: order.amountPaise,
           at: now,
         });
-        const refundId = randomUUID();
-        await tx.insert(refund).values({
-          id: refundId,
-          sourceType: 'DUPLICATE_ORDER',
-          sourceId: order.id,
-          orderId: order.id,
-          amountPaise: order.amountPaise,
-          status: 'REQUESTED',
-        });
         const version = obligation.version + 1;
         await tx.update(feeObligation).set({ version }).where(eq(feeObligation.id, obligation.id));
         await this.o.outbox.add(tx, {
@@ -175,28 +204,16 @@ export class Ledger {
             amountPaise: order.amountPaise,
           },
         });
-        await this.o.outbox.add(tx, {
-          type: 'RefundRequested',
-          schemaVersion: '1.0',
-          aggregate: { type: 'Refund', id: refundId, version: 1 },
-          payload: {
-            refundId,
-            sourceType: 'DUPLICATE_ORDER',
-            sourceId: order.id,
-            orderId: order.id,
-            amountPaise: order.amountPaise,
-          },
-        });
-        await this.o.outbox.addJob(tx, QUEUES.refunds, {
-          type: 'SendRefund',
-          schemaVersion: '1.0',
-          aggregate: { type: 'Refund', id: refundId, version: 2 },
-          payload: { refundId },
-        });
+        await this.#requestRefund(tx, 'DUPLICATE_ORDER', order.id, order.amountPaise, now);
       }
       return result;
     });
-    const level = outcome === 'CHARGED' || outcome === 'FAILED' ? 'info' : 'warn';
+    const level =
+      outcome === 'AMOUNT_MISMATCH'
+        ? 'error'
+        : outcome === 'CHARGED' || outcome === 'FAILED'
+          ? 'info'
+          : 'warn';
     logger[level](
       {
         orderId: report.orderId,
@@ -207,7 +224,9 @@ export class Ledger {
       },
       outcome === 'NO_CHANGE'
         ? 'late or repeated gateway report: no state change'
-        : 'gateway report processed',
+        : outcome === 'AMOUNT_MISMATCH'
+          ? 'ALERT: gateway took a different amount than the order; order failed, refund requested'
+          : 'gateway report processed',
     );
     return outcome;
   }
@@ -221,8 +240,15 @@ export class Ledger {
       // A failure never undoes a success; only an open order fails.
       return order.status === 'PENDING' || order.status === 'CREATED' ? 'FAILED' : 'NO_CHANGE';
     }
-    if (report.amountPaise !== undefined && report.amountPaise !== order.amountPaise)
-      return 'AMOUNT_MISMATCH';
+    if (report.amountPaise === undefined) {
+      throw new Error(`success report ${report.gatewayEventId} without an amount`);
+    }
+    // A mismatched order is closed and its money is already being refunded: nothing more to do.
+    if (order.failureReason === 'AMOUNT_MISMATCH') return 'NO_CHANGE';
+    if (report.amountPaise !== order.amountPaise) {
+      // After a counted success, a contradicting report is logged, never charged a second time.
+      return order.status === 'SUCCESS' ? 'NO_CHANGE' : 'AMOUNT_MISMATCH';
+    }
     if (order.status === 'SUCCESS') return 'NO_CHANGE';
     // PENDING, CREATED or FAILED (a late success, D-13) → SUCCESS.
     return obligation.status === 'DUE' ? 'CHARGED' : 'DUPLICATE_CHARGE';
@@ -234,6 +260,7 @@ export class Ledger {
     status: 'SUCCESS' | 'FAILED',
     report: GatewayReport,
     now: Date,
+    failureReason?: string,
   ): Promise<void> {
     const version = order.version + 1;
     await tx
@@ -242,6 +269,7 @@ export class Ledger {
         status,
         resolvedAt: now,
         version,
+        failureReason: status === 'FAILED' ? (failureReason ?? null) : null,
         ...(report.gatewayRef && status === 'SUCCESS' ? { gatewayRef: report.gatewayRef } : {}),
       })
       .where(and(eq(paymentOrder.id, order.id), eq(paymentOrder.version, order.version)));
@@ -253,6 +281,38 @@ export class Ledger {
         payload: { orderId: order.id, before: order.status, after: status, via: 'STATUS_QUERY' },
       });
     }
+  }
+
+  /** A refund row, RefundRequested, and the first SendRefund on the platform clock (refunded exactly once, INV 1). */
+  async #requestRefund(
+    tx: Tx,
+    sourceType: 'DUPLICATE_ORDER' | 'AMOUNT_MISMATCH',
+    orderId: string,
+    amountPaise: number,
+    now: Date,
+  ): Promise<void> {
+    const refundId = randomUUID();
+    await tx.insert(refund).values({
+      id: refundId,
+      sourceType,
+      sourceId: orderId,
+      orderId,
+      amountPaise,
+      status: 'REQUESTED',
+    });
+    await this.o.outbox.add(tx, {
+      type: 'RefundRequested',
+      schemaVersion: '1.0',
+      aggregate: { type: 'Refund', id: refundId, version: 1 },
+      payload: { refundId, sourceType, sourceId: orderId, orderId, amountPaise },
+    });
+    await this.o.scheduler.schedule(tx, {
+      jobType: 'SendRefund',
+      queue: QUEUES.refunds,
+      dedupKey: refundJobKey(refundId, 1),
+      payload: { refundId, attempt: 1 },
+      dueAt: now,
+    });
   }
 
   /** Records a confirmed refund once: refund CONFIRMED, REFUND ledger row, RefundConfirmed. */

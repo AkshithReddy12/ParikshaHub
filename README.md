@@ -59,7 +59,8 @@ Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; 
 
 ```sh
 pnpm install
-docker compose up -d --wait postgres redis rabbitmq   # integration tests need these
+docker compose up -d --wait postgres redis rabbitmq objectstore   # integration tests need these
+docker compose run --rm objectstore-init                          # creates the buckets (once)
 pnpm check        # format check, lint, build, typecheck, unit and integration tests: the same steps CI runs
 pnpm run up && pnpm test:e2e   # end-to-end tests against the whole stack on localhost:8080
 ```

@@ -204,8 +204,9 @@ CREATE TABLE document_type (                                  -- per exam, FR-DO
   PRIMARY KEY (exam_id, code)
 );
 CREATE TYPE doc_review AS ENUM ('PENDING_REVIEW','ACCEPTED','REJECTED');
--- One presigned upload slot (FR-DOC-003). The browser PUTs the file straight to object storage; the slot is verified
--- (object present, same size and SHA-256, magic bytes match the type) when it is attached or submitted.
+-- One presigned upload slot (FR-DOC-003). The browser PUTs the file to incoming/{id}; when it is attached or submitted
+-- the service checks it (present, same size and SHA-256, magic bytes match the type) and writes those bytes to
+-- object_key itself. A verified slot is final: no upload URL is issued for it again.
 CREATE TYPE upload_purpose AS ENUM ('PHOTO','SIGNATURE','DOCUMENT');
 CREATE TABLE upload (
   id             uuid PRIMARY KEY,
@@ -346,6 +347,8 @@ CREATE TABLE payment_order (
   created_at      timestamptz NOT NULL,
   expires_at      timestamptz NOT NULL,
   resolved_at     timestamptz,
+  failure_reason  text,                                       -- FAILED only: GATEWAY_FAILED | EXPIRED | NO_ANSWER |
+                                                              -- AMOUNT_MISMATCH (terminal: a later success is not counted)
   version         bigint NOT NULL DEFAULT 1                   -- PaymentReconciled aggregate version
 );
 -- D-10 / FR-PAY-003: at most one open order per obligation.
@@ -366,7 +369,7 @@ CREATE TABLE gateway_event (                                  -- raw, stored bef
   processed_at    timestamptz
 );
 
-CREATE TYPE ledger_kind AS ENUM ('CHARGE','DUPLICATE_CHARGE','REFUND');
+CREATE TYPE ledger_kind AS ENUM ('CHARGE','DUPLICATE_CHARGE','MISMATCHED_CHARGE','REFUND');  -- MISMATCHED_CHARGE: never counted, refunded
 CREATE TABLE ledger_entry (                                   -- append-only (trigger)
   id              uuid PRIMARY KEY,
   obligation_id   uuid NOT NULL REFERENCES fee_obligation(id),
@@ -383,7 +386,7 @@ CREATE UNIQUE INDEX one_charge_per_obligation ON ledger_entry (obligation_id)
 CREATE TYPE refund_status AS ENUM ('REQUESTED','SENT','CONFIRMED','FAILED_RETRYABLE');
 CREATE TABLE refund (
   id              uuid PRIMARY KEY,
-  source_type     text NOT NULL,                              -- 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER'
+  source_type     text NOT NULL,                              -- 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER' | 'AMOUNT_MISMATCH'
   source_id       text NOT NULL,                              -- objection id or duplicate order id
   order_id        uuid NOT NULL REFERENCES payment_order(id),
   amount_paise    bigint NOT NULL,
@@ -404,7 +407,21 @@ Status-query answers use `gateway_event_id = 'query:{orderId}:{status}'`, so the
 often the query runs. A `FAILED` order still accepts a later `SUCCESS` (D-13); after a failure one more status query is
 scheduled (`reconcile:order:{id}:late`) to catch it. A timeout is neither: the order stays `PENDING` and the
 `QueryOrderStatus` job scheduled when the order was created asks the gateway, backing off, until it answers or the
-order expires (then `FAILED`). The lock serialises concurrent callbacks for the same obligation so the outcome is decided by logic, and the unique
+order expires (then `FAILED`). **A success for a different amount than the order's** (only possible through a gateway fault: the checkout link
+carries the amount signed with the gateway secret, so an edited amount is refused at checkout) fails the order for
+good (`failure_reason = 'AMOUNT_MISMATCH'`), records a `MISMATCHED_CHARGE` for what was taken, requests a refund
+(`source_type = 'AMOUNT_MISMATCH'`) and emits `PaymentAmountMismatch` (alert). The fee stays `DUE` and no order is
+left open, so the candidate can pay again.
+
+**Status queries** back off (2, 4, 8, 16 min, capped at 30 min and at the expiry time). Not found after expiry →
+`FAILED` (`EXPIRED`). Still undecided or unanswered 2 h after expiry, or after 12 queries → `FAILED` (`NO_ANSWER`) with
+an alert; the late check still catches a success.
+
+**Refunds** run as scheduled jobs on the platform clock (`refund:{id}:{attempt}`): `SendRefund`, then
+`QueryRefundStatus` while the gateway reports it `PENDING`, after 1 m, 5 m, 15 m, 1 h, 2 h, 4 h, 8 h, 12 h ×4, 8 h
+(about 71 h). After that the refund stays `SENT` / `FAILED_RETRYABLE` and an alert is logged for finance.
+
+The lock serialises concurrent callbacks for the same obligation so the outcome is decided by logic, and the unique
 indexes above remain the backstop if that logic is ever wrong.
 
 ---
@@ -977,7 +994,7 @@ CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
 
 | Bucket | Key | Writer | Readers (read-only grant) |
 |---|---|---|---|
-| ph-application | `photos/{applicationId}/v{n}.{jpg\|png}`, `signatures/{applicationId}/v{n}.{jpg\|png}`, `docs/{applicationId}/{type}/v{n}` | application | admitcard (photos, signatures) |
+| ph-application | `incoming/{uploadId}` (browser uploads, presigned), then after verification the service writes `photos/{applicationId}/v{n}.{jpg\|png}`, `signatures/{applicationId}/v{n}.{jpg\|png}`, `docs/{applicationId}/{type}/v{n}` (never presigned for upload, so a verified file cannot change) | application | admitcard (photos, signatures) |
 | ph-cards | `cards/{candidateId}/v{version}.pdf` | admitcard | — (presigned to owner) |
 | ph-scanning | `sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png`, `quarantine/...` | scanning | evaluation reviewers via presigned URL for assigned tasks |
 | ph-allocation | `snapshots/{snapshotId}.json.gz`, `runs/{runId}.jsonl.gz` | allocation | — |

@@ -78,7 +78,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | `notify.sms` | notification | sms-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.sms.dlq` | 100/s shared token bucket |
 | `department.delivery` | notification | department-deliverer | `DeliverRevision` | 5 | platform-clock schedule: 1 m, 5 m, 15 m, 1 h, then hourly to 72 h | `department.delivery.dlq` | Persistent pending state in DB |
 | `payment.reconcile` | payment (scheduler) | payment-reconciler | `QueryOrderStatus` | 10 | platform-clock schedule | `payment.reconcile.dlq` | First query 2 min after the order (`STATUS_CHECK_AFTER_SECONDS`), then backing off until the gateway answers or the order expires; a failed order is asked once more after 2 h (`LATE_CHECK_AFTER_MINUTES`) |
-| `refund.reconcile` | payment (outbox, with the duplicate charge) | payment-reconciler | `SendRefund` | 10 | 5 s, 30 s, 5 min | `refund.reconcile.dlq` | Gateway refund id = refund id, so a retried call refunds once |
+| `refund.reconcile` | payment (scheduler) | payment-reconciler | `SendRefund` / `QueryRefundStatus` | 10 | platform-clock schedule: 1 m, 5 m, 15 m, 1 h, 2 h, 4 h, 8 h, 12 h ×4, 8 h (~71 h), then an alert | `refund.reconcile.dlq` (unexpected errors only) | Refunds for duplicate charges and wrong amounts. A PENDING refund is asked about, never dead-lettered; the gateway dedups by refund id |
 
 Every DLQ has a depth alert and a command to inspect and replay it: `pnpm dlq list <queue>` and
 `pnpm dlq replay <queue> [--id <messageId>]`. Replay sends the message back to `<queue>` with its retry count reset,
@@ -158,6 +158,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | `FeePaid` | 1.0 | `obligationId, kind, sourceId, candidateId, orderId, amountPaise, paidAt` | application, allocation, evaluation (objection fees) |
 | `FeeWaived` | 1.0 | `obligationId, sourceId, candidateId` | application, allocation |
 | `DuplicateChargeDetected` | 1.0 | `obligationId, orderId, amountPaise` | (alerts) |
+| `PaymentAmountMismatch` | 1.0 | `obligationId, orderId, expectedPaise, takenPaise, via` | (alerts); the order is FAILED and the amount taken is refunded |
 | `RefundRequested` | 1.0 | `refundId, sourceType, sourceId, orderId, amountPaise` | (history) |
 | `RefundConfirmed` | 1.0 | `refundId, sourceType, sourceId, candidateId, amountPaise, confirmedAt` | evaluation, notification |
 | `PaymentReconciled` | 1.0 | `orderId, before, after, via` | (finance dashboard) |
@@ -239,7 +240,7 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 | `SendNotification` | `notify.whatsapp` / `notify.sms` | `channelDeliveryId` | unique row; `SENDING` before call; vendor idempotency key = row id |
 | `DeliverRevision` | `department.delivery` | `deliveryId` | delivery id header; department dedups |
 | `QueryOrderStatus` | `payment.reconcile` | `orderId, attempt` (1, 2, … or `'late'`) | scheduled-job dedup key `reconcile:order:{id}:{attempt}`; answers recorded as gateway event `query:{orderId}:{status}` |
-| `SendRefund` | `refund.reconcile` | `refundId` | unique refund per source; `CONFIRMED` refund → ack and skip; one `REFUND` ledger row per refund |
+| `SendRefund` / `QueryRefundStatus` | `refund.reconcile` | `refundId, attempt` | scheduled-job dedup key `refund:{refundId}:{attempt}`; unique refund per source; `CONFIRMED` refund → ack and skip; one `REFUND` ledger row per refund |
 
 ## 8. Department notifications and verification
 
