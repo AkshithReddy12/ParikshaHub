@@ -4,8 +4,9 @@ import type { Logger } from 'pino';
 import type { Clock } from '../clock.js';
 import type { Database } from '../db.js';
 import { safeErrorMessage } from '../logger.js';
-import { childSpan, continueTrace, parseTraceparent, runWithTrace } from '../trace.js';
-import { envelopeSchema, type Envelope } from './envelope.js';
+import { childSpan, newTrace, parseTraceparent, runWithTrace } from '../trace.js';
+import { waitForConfirmsWithin } from './broker.js';
+import { envelopeSchema, runWithEnvelope, type Envelope } from './envelope.js';
 import type { Tx } from './outbox.js';
 import { inbox, projectionCursor } from './tables.js';
 import { EXCHANGES, retryQueueName, type QueueSpec } from './topology.js';
@@ -41,8 +42,16 @@ export interface ConsumeOptions {
   /** Inbox key; defaults to the queue name. */
   readonly consumer?: string;
   readonly prefetch?: number;
-  /** Track `aggregate.version` per aggregate: drop stale versions, flag gaps. */
-  readonly ordering?: 'none' | 'aggregate';
+  /**
+   * Track `aggregate.version` per aggregate (events.md §4.3):
+   * - `aggregate`: drop stale versions and flag gaps. Only correct when the queue is bound to every event type of
+   *   that aggregate; otherwise versions of unbound types look like permanent gaps.
+   * - `latest`: drop stale versions, never flag gaps. For consumers bound to some of an aggregate's events, each of
+   *   which carries the full state they need.
+   */
+  readonly ordering?: 'none' | 'aggregate' | 'latest';
+  /** Bound on broker confirms for retry and DLQ re-routing. Default 10 s. */
+  readonly confirmTimeoutMs?: number;
   readonly logger?: Logger;
   /** Called after each message is settled; tests and metrics use it. */
   readonly onSettled?: (outcome: Outcome, envelope: Envelope | undefined) => void;
@@ -73,7 +82,7 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
   ): Promise<void> {
     const headers = { ...(msg.properties.headers as Record<string, unknown>), ...extra };
     channel.publish(exchange, routingKey, msg.content, { ...msg.properties, headers });
-    await channel.waitForConfirms();
+    await waitForConfirmsWithin(channel, options.confirmTimeoutMs ?? 10_000);
   }
 
   async function deadLetter(msg: ConsumeMessage, attempt: number, reason: string): Promise<void> {
@@ -84,16 +93,25 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
     });
   }
 
-  async function processOne(msg: ConsumeMessage): Promise<[Outcome, Envelope | undefined]> {
-    const attempt = Number(header(msg, 'x-attempt') ?? 0) + 1;
-    let envelope: Envelope;
+  function parse(msg: ConsumeMessage): Envelope | Error {
     try {
-      envelope = envelopeSchema.parse(JSON.parse(msg.content.toString('utf8')));
+      return envelopeSchema.parse(JSON.parse(msg.content.toString('utf8')));
     } catch (err) {
-      logger?.error({ err, queue: queue.name }, 'unreadable message sent to the DLQ');
-      await deadLetter(msg, attempt, `Invalid envelope: ${safeErrorMessage(err)}`);
+      return err instanceof Error ? err : new Error('unparseable message');
+    }
+  }
+
+  async function processOne(
+    msg: ConsumeMessage,
+    parsed: Envelope | Error,
+  ): Promise<[Outcome, Envelope | undefined]> {
+    const attempt = Number(header(msg, 'x-attempt') ?? 0) + 1;
+    if (parsed instanceof Error) {
+      logger?.error({ err: parsed, queue: queue.name }, 'unreadable message sent to the DLQ');
+      await deadLetter(msg, attempt, `Invalid envelope: ${safeErrorMessage(parsed)}`);
       return ['dead-lettered', undefined];
     }
+    const envelope = parsed;
 
     try {
       const outcome = await database.db.transaction(async (tx): Promise<Outcome> => {
@@ -106,7 +124,15 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
 
         let gap = false;
         const { aggregate } = envelope;
-        if (options.ordering === 'aggregate') {
+        const ordered = options.ordering === 'aggregate' || options.ordering === 'latest';
+        if (ordered) {
+          // Make sure the cursor row exists before locking it: FOR UPDATE on a missing row locks nothing, so two
+          // versions of a new aggregate could otherwise apply concurrently and out of order. A concurrent insert of
+          // the same key waits here until the other transaction commits.
+          await tx
+            .insert(projectionCursor)
+            .values({ aggregateType: aggregate.type, aggregateId: aggregate.id, appliedVersion: 0 })
+            .onConflictDoNothing();
           const [cursor] = await tx
             .select({ applied: projectionCursor.appliedVersion })
             .from(projectionCursor)
@@ -118,13 +144,13 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
             )
             .for('update');
           const applied = cursor?.applied ?? 0;
-          if (cursor && aggregate.version <= applied) return 'stale';
-          gap = aggregate.version > applied + 1;
+          if (aggregate.version <= applied) return 'stale';
+          gap = options.ordering === 'aggregate' && aggregate.version > applied + 1;
         }
 
-        await handler(envelope, { tx, attempt, gap });
+        await runWithEnvelope(envelope, () => handler(envelope, { tx, attempt, gap }));
 
-        if (options.ordering === 'aggregate') {
+        if (ordered) {
           await tx
             .insert(projectionCursor)
             .values({
@@ -162,11 +188,17 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
 
   function onMessage(msg: ConsumeMessage | null): void {
     if (!msg) return; // the broker cancelled the consumer (queue deleted)
-    const incoming = parseTraceparent(header(msg, 'traceparent') as string | undefined);
-    const trace = incoming ? childSpan(incoming) : continueTrace(undefined);
+    const parsed = parse(msg);
+    // Continue the producer's trace: from the traceparent header, else from the envelope, else a new one.
+    const incoming =
+      parseTraceparent(header(msg, 'traceparent') as string | undefined) ??
+      (parsed instanceof Error
+        ? undefined
+        : { traceId: parsed.traceId, spanId: '0'.repeat(16), flags: 1 });
+    const trace = incoming ? childSpan(incoming) : newTrace();
     const work = runWithTrace(trace, async () => {
       try {
-        const [outcome, envelope] = await processOne(msg);
+        const [outcome, envelope] = await processOne(msg, parsed);
         channel.ack(msg); // only after the transaction committed or the message was re-routed
         options.onSettled?.(outcome, envelope);
       } catch (err) {

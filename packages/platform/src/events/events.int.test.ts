@@ -6,7 +6,7 @@ import { ManualClock } from '../clock.js';
 import { createDatabase, runPlatformMigrations, type Database } from '../db.js';
 import { createTestDatabase, type TestDatabase } from '../testing.js';
 import { currentTrace, newTrace, runWithTrace } from '../trace.js';
-import { connectBroker, type Broker } from './broker.js';
+import { ConfirmTimeoutError, connectBroker, type Broker } from './broker.js';
 import {
   NonRetryableError,
   consume,
@@ -16,7 +16,7 @@ import {
 } from './consumer.js';
 import { listDeadLetters, replayDeadLetters } from './dlq.js';
 import { createEnvelope, type Envelope } from './envelope.js';
-import { Outbox, OutboxRelay } from './outbox.js';
+import { Outbox, OutboxRelay, UnroutableJobError } from './outbox.js';
 import { EXCHANGES, declareQueue, deadLetterQueueName, retryQueueName } from './topology.js';
 
 const AMQP_URL = process.env.TEST_AMQP_URL ?? 'amqp://ph:ph_local_only@localhost:5672';
@@ -46,7 +46,7 @@ describe('event backbone (needs the Postgres and RabbitMQ containers)', () => {
 
   async function startConsumer(
     handler: Handler,
-    ordering: 'none' | 'aggregate' = 'none',
+    ordering: 'none' | 'aggregate' | 'latest' = 'none',
     prefetch = 10,
   ) {
     await consumer?.stop(1000);
@@ -87,6 +87,29 @@ describe('event backbone (needs the Postgres and RabbitMQ containers)', () => {
         aggregate: { type: 'Seat', id: seatId, version },
         payload: { seatId },
       }),
+    );
+
+  /** Sends envelopes straight to the queue, bypassing the outbox, to control delivery order and timing. */
+  const deliver = async (...envelopes: Envelope[]) => {
+    const { channel } = await broker();
+    for (const envelope of envelopes) {
+      channel.sendToQueue(queue.name, Buffer.from(JSON.stringify(envelope)), {
+        messageId: envelope.eventId,
+        persistent: true,
+      });
+    }
+    await channel.waitForConfirms();
+  };
+  const seatEvent = (seatId: string, version: number) =>
+    createEnvelope(
+      {
+        type: 'SeatRequested',
+        schemaVersion: '1.0',
+        aggregate: { type: 'Seat', id: seatId, version },
+        payload: { seatId },
+      },
+      producer,
+      clock,
     );
 
   const outcomes = (eventId: string) =>
@@ -322,4 +345,166 @@ describe('event backbone (needs the Postgres and RabbitMQ containers)', () => {
     expect(settled.every((s) => s.outcome === 'applied')).toBe(true);
     expect(order).toEqual(ids);
   });
+
+  it('applies the first two versions of a new aggregate in order, even when delivered together', async () => {
+    // Each handler overwrites the seat with its version and is slow, so concurrent deliveries overlap.
+    await startConsumer(
+      async (envelope, { tx }) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const { seatId } = envelope.payload as { seatId: string };
+        const version = envelope.aggregate.version;
+        await tx
+          .insert(seat)
+          .values({ id: seatId, taken: version })
+          .onConflictDoUpdate({ target: seat.id, set: { taken: version } });
+      },
+      'aggregate',
+      40,
+    );
+    const ids = Array.from({ length: 15 }, (_v, i) => `s-race-${i}`);
+    await deliver(...ids.flatMap((id) => [seatEvent(id, 1), seatEvent(id, 2)]));
+    await vi.waitFor(() => expect(settled).toHaveLength(30), { timeout: 10_000 });
+    for (const id of ids) expect(await seatCount(id)).toBe(2); // never v1 over v2
+  });
+
+  it("drops stale versions without flagging gaps in 'latest' mode", async () => {
+    const seen: [number, boolean][] = [];
+    await startConsumer(
+      async (envelope, ctx) => {
+        seen.push([envelope.aggregate.version, ctx.gap]);
+        await takeSeat(envelope, ctx);
+      },
+      'latest',
+      1,
+    );
+    const [v1, v3, v2] = [
+      seatEvent('s-latest', 1),
+      seatEvent('s-latest', 3),
+      seatEvent('s-latest', 2),
+    ];
+    await deliver(v1, v3, v2);
+    await vi.waitFor(() => expect(settled).toHaveLength(3));
+    expect(seen).toEqual([
+      [1, false],
+      [3, false],
+    ]);
+    expect(outcomes(v2.eventId)).toEqual(['stale']);
+  });
+
+  it('keeps a job pending when its queue does not exist, and publishes it once declared', async () => {
+    const jobQueue = { name: `${run}.jobs`, retryDelaysMs: [50] };
+    const job = await database.db.transaction((tx) =>
+      outbox.addJob(tx, jobQueue.name, {
+        type: 'GenerateCard',
+        schemaVersion: '1.0',
+        aggregate: { type: 'Card', id: 'c-1', version: 1 },
+        payload: { candidateId: 'c-1' },
+      }),
+    );
+    const r = await relay();
+    await expect(r.publishBatch()).rejects.toThrow(UnroutableJobError);
+    const pending = await database.pool.query<{ published: boolean }>(
+      'SELECT published_at IS NOT NULL AS published FROM svc.outbox WHERE event_id = $1',
+      [job.eventId],
+    );
+    expect(pending.rows).toEqual([{ published: false }]);
+
+    const { channel } = await broker();
+    await declareQueue(channel, jobQueue, [
+      { exchange: EXCHANGES.jobs, routingKeys: [jobQueue.name] },
+    ]);
+    try {
+      expect(await r.publishBatch()).toBe(1);
+      const got = await vi.waitFor(async () => {
+        const msg = await channel.get(jobQueue.name, { noAck: true });
+        if (!msg) throw new Error('not yet');
+        return msg;
+      });
+      expect(got.properties.messageId).toBe(job.eventId);
+    } finally {
+      await channel.deleteQueue(jobQueue.name);
+      await channel.deleteQueue(deadLetterQueueName(jobQueue.name));
+      await channel.deleteQueue(retryQueueName(jobQueue.name, 1));
+    }
+  });
+
+  it('gives up on a broker that never confirms, rolls back, and releases the rows', async () => {
+    const envelope = await submit('s-no-confirm');
+    const stalled = {
+      publish: () => true,
+      waitForConfirms: () => new Promise<void>(() => undefined),
+      on: () => stalled,
+      off: () => stalled,
+    };
+    const stuck = new OutboxRelay({
+      database,
+      channel: stalled as unknown as Broker['channel'],
+      producer,
+      clock,
+      confirmTimeoutMs: 200,
+    });
+    const started = Date.now();
+    await expect(stuck.publishBatch()).rejects.toThrow(ConfirmTimeoutError);
+    expect(Date.now() - started).toBeLessThan(2000);
+    // The rows are pending and unlocked: a healthy relay publishes them straight away.
+    await startConsumer(takeSeat);
+    expect(await (await relay()).publishBatch()).toBe(1);
+    await vi.waitFor(() => expect(outcomes(envelope.eventId)).toEqual(['applied']));
+  });
+
+  it('carries the trace and causation of the handled event into the events it produces', async () => {
+    const trace = newTrace();
+    await startConsumer(async (envelope, { tx }) => {
+      if (envelope.type !== 'SeatRequested') return;
+      await outbox.add(tx, {
+        type: 'SeatAllocated',
+        schemaVersion: '1.0',
+        aggregate: { type: 'Allocation', id: `a-${envelope.aggregate.id}`, version: 1 },
+        payload: {},
+      });
+    });
+    const cause = await runWithTrace(trace, () => submit('s-cause'));
+    await (await relay()).publishBatch();
+    await vi.waitFor(() => expect(outcomes(cause.eventId)).toEqual(['applied']));
+    const { rows } = await database.pool.query<{ trace_id: string; causation_id: string }>(
+      "SELECT trace_id, causation_id FROM svc.outbox WHERE event_type = 'SeatAllocated'",
+    );
+    expect(rows).toEqual([{ trace_id: trace.traceId, causation_id: cause.eventId }]);
+    await (await relay()).publishBatch(); // publish it so later tests start with an empty outbox
+  });
+
+  it('reports an unexpected broker disconnect so the process can restart', async () => {
+    const name = `${run}-doomed`;
+    let lost = false;
+    const doomed = await connectBroker({
+      url: AMQP_URL,
+      name,
+      onConnectionLost: () => {
+        lost = true;
+      },
+    });
+    const auth = `Basic ${Buffer.from('ph:ph_local_only').toString('base64')}`;
+    const api = process.env.TEST_RABBITMQ_API ?? 'http://localhost:15672/api';
+    // The management API lists connections a few seconds after they open.
+    const connection = await vi.waitFor(
+      async () => {
+        const list = (await (
+          await fetch(`${api}/connections`, { headers: { authorization: auth } })
+        ).json()) as {
+          name: string;
+          client_properties: { connection_name?: string };
+        }[];
+        const found = list.find((c) => c.client_properties.connection_name === name);
+        if (!found) throw new Error('not listed yet');
+        return found;
+      },
+      { timeout: 20_000, interval: 500 },
+    );
+    await fetch(`${api}/connections/${encodeURIComponent(connection.name)}`, {
+      method: 'DELETE',
+      headers: { authorization: auth },
+    });
+    await vi.waitFor(() => expect(lost).toBe(true), { timeout: 10_000 });
+    await doomed.close();
+  }, 40_000);
 });

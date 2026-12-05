@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { v7 as uuidv7 } from 'uuid';
 import { z } from 'zod';
 import type { Clock } from '../clock.js';
@@ -52,17 +53,33 @@ export function eventRoutingKey(
   return `${envelope.producer}.${envelope.type}.v${majorVersion(envelope.schemaVersion)}`;
 }
 
-/** Builds the full envelope: UUIDv7 id and `occurredAt` from the platform clock, trace from the current context. */
+const handling = new AsyncLocalStorage<Envelope>();
+
+/** Runs `fn` while handling `envelope`; events created inside default their `causationId` to its `eventId`. */
+export function runWithEnvelope<T>(envelope: Envelope, fn: () => T): T {
+  return handling.run(envelope, fn);
+}
+
+/** The event or job the current code is handling, if any. */
+export function currentEnvelope(): Envelope | undefined {
+  return handling.getStore();
+}
+
+/**
+ * Builds the full envelope: UUIDv7 id and `occurredAt` from the platform clock; trace and causation from the event
+ * being handled, if any.
+ */
 export function createEnvelope<P>(event: NewEvent<P>, producer: string, clock: Clock): Envelope<P> {
   const nowMs = clock.nowMs();
+  const cause = currentEnvelope();
   return envelopeSchema.parse({
     eventId: uuidv7({ msecs: nowMs }),
     type: event.type,
     schemaVersion: event.schemaVersion,
     occurredAt: new Date(nowMs).toISOString(),
     producer,
-    traceId: (currentTrace() ?? newTrace()).traceId,
-    causationId: event.causationId ?? null,
+    traceId: (currentTrace() ?? (cause ? { traceId: cause.traceId } : newTrace())).traceId,
+    causationId: event.causationId ?? cause?.eventId ?? null,
     aggregate: event.aggregate,
     payload: event.payload,
   }) as Envelope<P>;

@@ -88,13 +88,19 @@ and removes it from the DLQ only after the broker confirms the copy.
 
 1. **Publishing.** Producers never publish directly. They write an outbox row in the same transaction as the
    state change. The relay publishes in `seq` order with publisher confirms, then sets `published_at`. A crash after
-   publish and before marking causes a re-publish with the same `eventId`; consumers dedup.
+   publish and before marking causes a re-publish with the same `eventId`; consumers dedup. Before `outbox.add`, the
+   producer locks the aggregate row (`SELECT … FOR UPDATE`) and bumps its version in the same transaction, so two
+   writers never commit the same or reordered aggregate versions. Jobs are published as `mandatory`; every producer
+   declares the queues it sends jobs to at start-up, and a job the broker cannot route fails the batch and stays
+   pending instead of being lost. The relay waits at most 10 s for broker confirms, then rolls back and retries.
 2. **Consuming.** `consume()` opens a transaction, inserts `inbox(consumer, eventId)` (conflict → ack and skip),
    checks `aggregate.version` against `projection_cursor`, applies the effect, writes any new outbox rows, commits,
    then acks. Ack happens only after commit.
 3. **Stale and early events.** Version ≤ applied → ack and ignore. Version > applied + 1 → the handler either
    applies (if the event is a full-state snapshot, which all `*Changed` events are) or nacks to the retry ladder
-   while the gap fills.
+   while the gap fills. This is `consume({ ordering: 'aggregate' })`, and it is only correct when the queue is bound
+   to **every** event type of that aggregate. A consumer bound to some of them uses `ordering: 'latest'`: stale
+   versions are dropped, and a version jump is not treated as a gap.
 4. **Retry.** On a thrown error the message is republished to `ph.retry` with `x-attempt` incremented and routed to
    the next TTL queue; after the last rung it goes to the DLQ with `x-error` and `x-attempt` headers.
    Non-retryable errors (validation, corrupt input) go straight to the DLQ or to a domain quarantine.
@@ -221,8 +227,8 @@ photo, date of birth or ID number.
 
 ## 7. Job messages
 
-Jobs are commands on `ph.jobs`, also enqueued through the outbox (as `kind = 'job'` rows), so a job is never lost
-between "decided" and "enqueued".
+Jobs are commands on `ph.jobs`, also enqueued through the outbox (rows with `job_queue` set to the target queue,
+via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". Jobs use the same envelope as events.
 
 | Job | Queue | Body | Idempotency |
 |---|---|---|---|

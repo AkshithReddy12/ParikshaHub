@@ -8,6 +8,7 @@ import type { Database } from '../db.js';
 import { childSpan, formatTraceparent } from '../trace.js';
 import { createEnvelope, eventRoutingKey, type Envelope, type NewEvent } from './envelope.js';
 import { outbox } from './tables.js';
+import { waitForConfirmsWithin } from './broker.js';
 import { EXCHANGES } from './topology.js';
 
 /** A Drizzle database or transaction for any service schema. */
@@ -81,6 +82,13 @@ export interface RelayOptions {
   readonly batchSize?: number;
   /** Pause between polls when the outbox is empty. Default 200 ms. */
   readonly idleMs?: number;
+  /** Give up on a batch (and roll back, releasing its locks) if the broker has not confirmed by then. Default 10 s. */
+  readonly confirmTimeoutMs?: number;
+}
+
+/** Thrown when a job was published to a queue that does not exist; the batch rolls back and stays pending. */
+export class UnroutableJobError extends Error {
+  override readonly name = 'UnroutableJobError';
 }
 
 /**
@@ -117,26 +125,43 @@ export class OutboxRelay {
         .limit(this.#options.batchSize ?? 100)
         .for('update');
       if (rows.length === 0) return 0;
-      for (const row of rows) {
-        const envelope = toEnvelope(row, producer);
-        const exchange = row.jobQueue ? EXCHANGES.jobs : EXCHANGES.events;
-        const routingKey = row.jobQueue ?? eventRoutingKey(envelope);
-        // A new span in the trace that caused the event.
-        const trace = childSpan({ traceId: row.traceId, spanId: '0'.repeat(16), flags: 1 });
-        channel.publish(exchange, routingKey, Buffer.from(JSON.stringify(envelope)), {
-          messageId: envelope.eventId,
-          type: envelope.type,
-          contentType: 'application/json',
-          persistent: true,
-          timestamp: Math.floor(clock.nowMs() / 1000),
-          headers: {
-            traceparent: formatTraceparent(trace),
-            'x-schema-version': envelope.schemaVersion,
-          },
-        });
+      // A job must land in its queue: published as mandatory, the broker returns it if no queue is bound. Producers
+      // declare every queue they send to at start-up (declareQueue), so a return means a missing declaration.
+      const returned: string[] = [];
+      const onReturn = (msg: { properties: { messageId?: unknown } }): void => {
+        returned.push(String(msg.properties.messageId));
+      };
+      channel.on('return', onReturn);
+      try {
+        for (const row of rows) {
+          const envelope = toEnvelope(row, producer);
+          const exchange = row.jobQueue ? EXCHANGES.jobs : EXCHANGES.events;
+          const routingKey = row.jobQueue ?? eventRoutingKey(envelope);
+          // A new span in the trace that caused the event.
+          const trace = childSpan({ traceId: row.traceId, spanId: '0'.repeat(16), flags: 1 });
+          channel.publish(exchange, routingKey, Buffer.from(JSON.stringify(envelope)), {
+            messageId: envelope.eventId,
+            type: envelope.type,
+            contentType: 'application/json',
+            persistent: true,
+            mandatory: row.jobQueue !== null,
+            timestamp: Math.floor(clock.nowMs() / 1000),
+            headers: {
+              traceparent: formatTraceparent(trace),
+              'x-schema-version': envelope.schemaVersion,
+            },
+          });
+        }
+        // Rejects if the broker nacks any message (e.g. a full queue) or does not answer in time; the transaction rolls
+        // back, so the rows stay pending and their locks are released.
+        await waitForConfirmsWithin(channel, this.#options.confirmTimeoutMs ?? 10_000);
+      } finally {
+        channel.off('return', onReturn);
       }
-      // Rejects if the broker nacks any message (e.g. a full queue); the transaction rolls back and rows stay pending.
-      await channel.waitForConfirms();
+      // A return is delivered before the confirm of the same message, so `returned` is complete here.
+      if (returned.length > 0) {
+        throw new UnroutableJobError(`no queue bound for job(s) ${returned.join(', ')}`);
+      }
       await tx
         .update(outbox)
         .set({ publishedAt: clock.now() })
