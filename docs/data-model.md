@@ -589,48 +589,88 @@ claims are kept and released ground-floor seats a resolution run took back are r
 
 ## 6. admitcard
 
+Migrations: `services/admitcard/drizzle/0000_admitcard.sql`, `0001_stale_cards.sql`. Three projections (one row per candidate, seat and
+centre-shift, each overwritten only by a newer version), the release marker, the cards and the jobs.
+
 ```sql
--- Projection of printable data (from application + allocation + catalog events). Owned copy; PII stays in this DB.
-CREATE TABLE card_subject (
+-- Projections (events.md §6): printable data from ApplicationSubmitted, the seat from AllocationChanged, the venue
+-- from CentreShiftConfigured. Owned copies; personal data stays in this database.
+CREATE TABLE card_candidate (
   candidate_id       uuid PRIMARY KEY,
-  roll_no            text NOT NULL,
   application_id     uuid NOT NULL,
-  printable          jsonb NOT NULL,                          -- name, dob, gender, guardian, id type + last4
-  photo_key          text NOT NULL,
-  photo_version      int  NOT NULL,
+  exam_id            text NOT NULL,
+  roll_no            text NOT NULL,
+  printable          jsonb NOT NULL,                          -- fullName, dob, gender, guardianName, photoIdType, photoIdLast4
+  needs_ground_floor boolean NOT NULL,
+  needs_scribe       boolean NOT NULL,
+  photo_key          text NOT NULL,                           -- in ph-application (read-only to admitcard)
+  photo_version      int  NOT NULL,                           -- newer CandidatePhotoChanged wins
   signature_key      text NOT NULL,
+  version            int  NOT NULL DEFAULT 1                  -- application aggregate version; ApplicationCorrected raises it
+);
+CREATE TABLE card_seat (
+  candidate_id       uuid PRIMARY KEY,
+  exam_id            text NOT NULL,
+  allocation_version int  NOT NULL,                           -- newer AllocationChanged wins
+  active             boolean NOT NULL,                        -- false: withdrawn, no card
   centre_shift_id    text,
-  allocation_version int,
-  venue              jsonb                                    -- centre name/address, shift times, accessibility
+  seat_kind          text
+);
+CREATE INDEX card_seat_exam ON card_seat (exam_id, candidate_id) WHERE active;
+CREATE TABLE card_venue (
+  centre_shift_id    text PRIMARY KEY,
+  exam_id            text NOT NULL,
+  centre_code        text NOT NULL,
+  shift_id           text NOT NULL,
+  venue              jsonb NOT NULL,                          -- name, address, startsAt, reportingAt, gateClosesAt
+  version            bigint NOT NULL
+);
+
+-- The controller's release (FR-CARD-002). Once present, the gap checker keeps every seated candidate carded.
+CREATE TABLE card_release (
+  exam_id            text PRIMARY KEY,
+  released_at        timestamptz NOT NULL,
+  released_by        text NOT NULL
 );
 
 CREATE TYPE card_status AS ENUM ('PENDING','QUEUED','GENERATING','READY','FAILED','SUPERSEDED','WITHDRAWN');
 CREATE TABLE admit_card (
   candidate_id       uuid NOT NULL,
   version            int  NOT NULL,
-  status             card_status NOT NULL,
-  allocation_version int  NOT NULL,
-  photo_version      int  NOT NULL,
-  object_key         text,                                    -- cards/{candidateId}/v{version}.pdf
-  sha256             bytea,
-  qr_token_hash      bytea NOT NULL UNIQUE,                   -- sha256 of the signed token
+  exam_id            text NOT NULL,
+  status             card_status NOT NULL,                    -- QUEUED -> GENERATING -> READY | FAILED
+  allocation_version int  NOT NULL,                           -- the seat this version prints
+  centre_shift_id    text NOT NULL,
+  photo_version      int  NOT NULL,                           -- the photo printed
+  candidate_version  int  NOT NULL DEFAULT 1,                 -- the application version printed (FR-CARD-001A)
+  object_key         text,                                    -- cards/{candidateId}/v{version}.pdf (FR-CARD-004)
+  sha256             bytea,                                   -- of the stored PDF
+  qr_token_hash      bytea NOT NULL,                          -- sha256 of the signed QR token (never the token)
+  attempts           int  NOT NULL DEFAULT 0,                 -- claims by a worker
+  queued_at          timestamptz NOT NULL,                    -- also bumped when the gap checker resends the job
+  started_at         timestamptz,
   generated_at       timestamptz,
   invalidated_at     timestamptz,
   invalid_reason     text,
-  PRIMARY KEY (candidate_id, version)
+  error              text,                                    -- why FAILED (bad photo, missing upload)
+  PRIMARY KEY (candidate_id, version),
+  CONSTRAINT ready_has_object CHECK (status <> 'READY' OR (object_key IS NOT NULL AND sha256 IS NOT NULL))
 );
+CREATE UNIQUE INDEX admit_card_qr ON admit_card (qr_token_hash);
 CREATE UNIQUE INDEX one_current_card ON admit_card (candidate_id)
   WHERE status NOT IN ('SUPERSEDED','WITHDRAWN');             -- INV 8
 CREATE UNIQUE INDEX one_object_per_card ON admit_card (object_key) WHERE object_key IS NOT NULL;
+CREATE INDEX admit_card_exam_status ON admit_card (exam_id, status);
 
 CREATE TYPE job_priority AS ENUM ('PRIORITY','BULK');
 CREATE TABLE card_job (
   candidate_id       uuid NOT NULL,
   card_version       int  NOT NULL,
   priority           job_priority NOT NULL,
-  enqueue_seq        bigserial,                               -- queue position = count ahead in same priority
-  status             text NOT NULL,                           -- QUEUED | DONE | DEAD
-  attempts           int  NOT NULL DEFAULT 0,
+  enqueue_seq        bigserial,                               -- queue position = count ahead in same priority (Scenario 6)
+  status             text NOT NULL CHECK (status IN ('QUEUED','DONE','FAILED')),
+  sends              int  NOT NULL DEFAULT 1,                 -- GenerateCard messages sent; the gap checker adds one per resend
+  done_at            timestamptz,
   PRIMARY KEY (candidate_id, card_version)                    -- one job per (candidate, version): FR-CARD-002
 );
 ```

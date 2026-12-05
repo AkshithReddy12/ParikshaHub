@@ -35,6 +35,14 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
       upstream: config.ALLOCATION_URL,
       access: ['CONTROLLER', 'BOARD_ADMIN'],
     },
+    // admitcard: the candidate's own card (from the session); release and progress (controller; board admins may
+    // read, and the admitcard service allows the release to the controller only)
+    { prefix: '/me/admit-card', upstream: config.ADMITCARD_URL, access: candidate },
+    {
+      prefix: '/admin/admit-cards',
+      upstream: config.ADMITCARD_URL,
+      access: ['CONTROLLER', 'BOARD_ADMIN'],
+    },
   ];
 }
 

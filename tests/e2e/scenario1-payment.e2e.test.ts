@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 import { afterAll, describe, expect, it } from 'vitest';
+import { rememberCandidate } from './candidates.js';
 
 /**
  * Scenario 1 through the running stack: a candidate applies, the payment gateway times out, and two success callbacks
@@ -22,8 +24,30 @@ const api = async (path: string, init: RequestInit = {}) => {
 };
 
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
-const png = (seed: string) =>
-  Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(seed)]);
+/** A real 8x8 PNG in a colour drawn from the seed: admit cards print the photo and signature. */
+const png = (seed: string) => {
+  const colour = createHash('sha256').update(seed).digest().subarray(0, 3);
+  const row = Buffer.concat([Buffer.from([0]), ...Array.from({ length: 8 }, () => colour)]);
+  const chunk = (type: string, data: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(8, 0);
+  header.writeUInt32BE(8, 4);
+  header[8] = 8; // bit depth
+  header[9] = 2; // RGB
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: 8 }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+};
 const pdf = (seed: string) => Buffer.from(`%PDF-1.4\n% ${seed}\n%%EOF\n`);
 
 async function waitFor<T>(
@@ -64,14 +88,16 @@ describe('Scenario 1: payment timeout and a late duplicate callback', () => {
     expect((await control('/simulators/payment/reset')).status).toBe(200);
 
     // 1. Register and apply.
+    const credentials = {
+      username: `e2e.${randomUUID().slice(0, 12)}`,
+      password: 'e2e-password-123',
+    };
     const registered = await api('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({
-        username: `e2e.${randomUUID().slice(0, 12)}`,
-        password: 'e2e-password-123',
-      }),
+      body: JSON.stringify(credentials),
     });
     expect(registered.status).toBe(201);
+    rememberCandidate({ ...credentials, token: String(registered.body.token) });
     const me = { authorization: `Bearer ${String(registered.body.token)}` };
     const seed = randomUUID();
     const put = async (purpose: string, body: Buffer, contentType: string, docType?: string) => {
