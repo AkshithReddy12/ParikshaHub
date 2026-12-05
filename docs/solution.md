@@ -244,7 +244,8 @@ Sketch:
    (`CentreShiftConfigured`, `ProximityPolicyPublished` from catalog). The controller requests a run
    (`POST /admin/allocation/runs`), which queues `RunAllocation` on `allocation.runs`; the worker freezes and hashes
    the snapshot, computes the placements, writes them in resumable chunks under the seat-counter checks and marks the
-   run `COMPUTED` (`AllocationRunCompleted.v1`). On approval it emits `AllocationChanged.v1` per seat.
+   run `COMPUTED` (`AllocationRunCompleted.v1`). On approval it emits `AllocationChanged.v1` per seat. A resolution
+   run (a delta run) then seats the exceptions in the nearest free seats, and is approved the same way.
 4. admitcard enqueues `cards.bulk` (or `cards.priority` for reissues); card-worker renders the PDF to
    `cards/{candidateId}/v{n}.pdf`, commits `READY`, emits `AdmitCardReady.v1` → public-read + notification.
 5. Hub uploads a batch; ingest-worker verifies and decodes; `SheetAccepted.v1` carries responses → evaluation.
@@ -394,13 +395,14 @@ _TODO — updated as each scenario lands._
 | # | Scenario | Status | Test | Runner |
 |---|---|---|---|---|
 | 1 | Payment timeout, then two success callbacks an hour apart: one charge, PAID once | done | `services/payment/src/payment.int.test.ts` (platform clock, 40 concurrent callbacks), `tests/e2e/scenario1-payment.e2e.test.ts` (whole stack) | — |
-| 2 | Base allocation run: capacity, accessibility first, same result twice, resumable | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
+| 2 | Base allocation run: capacity, accessibility first, same result twice, resumable; exceptions resolved | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks, resolution order), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly, resolution run, runs that fail or are discarded), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
 | 3–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
 - Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval"), delta
-  runs on cancellation (Scenario 3) and `ApplicationCorrected` changes to preferences are not built yet.
+  runs on cancellation (Scenario 3) and `ApplicationCorrected` changes to preferences are not built yet. Exceptions
+  are resolved by a resolution run (nearest free seat), not one by one by an administrator.
 - A capacity cut below seats already claimed fails the seat checks in allocation's projection and goes to the DLQ;
   catalog does not yet refuse it up front (it does not know claimed seats).
 - The run holds the whole snapshot in memory: 463 MB peak for 9 lakh candidates locally (heap capped at 512 MB in the

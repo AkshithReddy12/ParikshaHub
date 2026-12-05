@@ -2,9 +2,11 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   ALGORITHM_VERSION,
+  RESOLVE_VERSION,
   allocate,
   decodeSnapshot,
   encodeSnapshot,
+  resolveExceptions,
   type Snapshot,
   type SnapshotCandidate,
   type SnapshotCentreShift,
@@ -254,5 +256,103 @@ describe('snapshot encoding (FR-ALLOC-001)', () => {
       bytes.toString('utf8').replace('"CA1:S1","A","CA1","S1",2', '"CA1:S1","A","CA1","S1",9'),
     );
     expect(() => decodeSnapshot(gzipSync(tampered), hash)).toThrow(/hash/);
+  });
+});
+
+describe('resolveExceptions (FR-ALLOC-009)', () => {
+  // A ring of six districts, each next to the two beside it.
+  const ring = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const proximity = Object.fromEntries(
+    ring.map((d, i) => [d, [ring[(i + 1) % 6]!, ring[(i + 5) % 6]!]]),
+  );
+  const resolution = (
+    centreShifts: SnapshotCentreShift[],
+    candidates: SnapshotCandidate[],
+  ): Snapshot => ({
+    ...snapshot(centreShifts, candidates, proximity),
+    algorithmVersion: RESOLVE_VERSION,
+  });
+
+  it('seats each candidate in the nearest district with a free seat, in base order', () => {
+    // Free seats only two and three hops from A.
+    const seats = [cs('C3:S1', 'C', 1), cs('C4:S1', 'D', 5)];
+    const first = candidate(['A']);
+    const second = candidate(['A']);
+    const result = resolveExceptions(resolution(seats, [second, first]));
+    expect(placementOf(result, first)).toMatchObject({ centreShiftId: 'C3:S1', rank: 5 }); // 2 hops
+    expect(placementOf(result, second)).toMatchObject({ centreShiftId: 'C4:S1', rank: 6 }); // 3 hops
+    expect(result.summary.byDistance).toEqual({ 2: 1, 3: 1 });
+  });
+
+  it('reaches districts the proximity policy does not, rather than leave a candidate unplaced', () => {
+    const result = resolveExceptions(
+      resolution([cs('Z9:S1', 'Z', 1)], [candidate(['A']), candidate(['A'])]),
+    );
+    expect(result.summary.allocated).toBe(1);
+    expect(result.summary.exceptions.NO_SEAT_IN_RANGE).toBe(1);
+  });
+
+  it('takes back a released ground-floor seat for an accessibility candidate, never more than are unused', () => {
+    // One unreleased ground-floor seat, two released ones of which one is still free as a general seat.
+    const shift: SnapshotCentreShift = { ...cs('C1:S1', 'A', 1, 1, 1), releasedGroundFloor: 2 };
+    const [s1, s2, s3] = [
+      candidate(['A'], { groundFloor: true, scribe: true }),
+      candidate(['A'], { groundFloor: true }),
+      candidate(['A'], { groundFloor: true }),
+    ];
+    const general = candidate(['A']);
+    const result = resolveExceptions(resolution([shift], [s1, s2, s3, general]));
+    expect(placementOf(result, s1)).toMatchObject({ seatKind: 'SCRIBE' });
+    expect(placementOf(result, s1).fromReleased).toBeUndefined();
+    expect(placementOf(result, s2)).toMatchObject({ seatKind: 'GROUND_FLOOR', fromReleased: true });
+    expect(placementOf(result, s3).reason).toBe('NO_ACCESSIBLE_SEAT');
+    // The general seat went back to the ground floor, so the general candidate has none.
+    expect(placementOf(result, general).reason).toBe('NO_SEAT_IN_RANGE');
+    expect(result.summary.reclaimedGroundFloor).toBe(1);
+  });
+
+  it('gives the same result and hash for the same input in any order, and never exceeds a free seat', () => {
+    const random = prng(7);
+    const seats = ring.flatMap((d) =>
+      [1, 2].map((k) => ({
+        ...cs(`${d}${k}:S1`, d, Math.floor(random() * 6), Math.floor(random() * 3), 1),
+        releasedGroundFloor: Math.floor(random() * 3),
+      })),
+    );
+    const people = Array.from({ length: 60 }, () =>
+      candidate([ring[Math.floor(random() * 6)]!], {
+        groundFloor: random() < 0.2,
+        scribe: random() < 0.05,
+      }),
+    ).map((c) => (c.scribe ? { ...c, groundFloor: true } : c));
+    const a = resolveExceptions(resolution(seats, people));
+    const b = resolveExceptions(resolution([...seats].reverse(), [...people].reverse()));
+    expect(b.resultHash.equals(a.resultHash)).toBe(true);
+    expect(b.placements).toEqual(a.placements);
+    const encoded = encodeSnapshot(resolution(seats, people));
+    expect(resolveExceptions(decodeSnapshot(encoded.gzipped, encoded.hash)).resultHash).toEqual(
+      a.resultHash,
+    );
+    for (const s of seats) {
+      const mine = a.placements.filter((p) => p.centreShiftId === s.id);
+      const general = mine.filter((p) => p.seatKind === 'GENERAL').length;
+      const reclaimed = mine.filter((p) => p.fromReleased).length;
+      const groundFloor = mine.filter((p) => p.seatKind !== 'GENERAL' && !p.fromReleased).length;
+      expect(groundFloor).toBeLessThanOrEqual(s.groundFloorSeats);
+      expect(reclaimed).toBeLessThanOrEqual(s.releasedGroundFloor);
+      expect(general + reclaimed).toBeLessThanOrEqual(s.generalSeats);
+      expect(mine.filter((p) => p.seatKind === 'SCRIBE').length).toBeLessThanOrEqual(1);
+    }
+    // Free seats left over means nobody of that kind is unplaced.
+    const generalLeft = seats.reduce(
+      (sum, s) =>
+        sum +
+        s.generalSeats -
+        a.placements.filter(
+          (p) => p.centreShiftId === s.id && (p.seatKind === 'GENERAL' || p.fromReleased),
+        ).length,
+      0,
+    );
+    if (generalLeft > 0) expect(a.summary.exceptions.NO_SEAT_IN_RANGE).toBe(0);
   });
 });

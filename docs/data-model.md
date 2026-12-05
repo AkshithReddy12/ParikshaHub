@@ -496,7 +496,9 @@ CREATE TABLE allocation_snapshot (
   candidate_count    int NOT NULL,
   centre_shift_count int NOT NULL,
   snapshot_hash      bytea NOT NULL,                          -- sha256 of the canonical bytes (before gzip)
-  object_key         text NOT NULL                            -- snapshots/{id}.json.gz in ph-allocation
+  object_key         text NOT NULL,                           -- snapshots/{id}.json.gz in ph-allocation
+  config_fingerprint text NOT NULL                            -- sha256 of every centre-shift's status and capacities;
+                                                              -- checked before each chunk (a change fails the run)
 );
 CREATE TYPE run_type   AS ENUM ('BASE','DELTA');
 CREATE TYPE run_status AS ENUM ('QUEUED','RUNNING','COMPUTED','FINALISED','FAILED');
@@ -509,7 +511,7 @@ CREATE TABLE allocation_run (
   parent_run_id      uuid REFERENCES allocation_run(id),
   verify_of          uuid REFERENCES allocation_run(id),      -- verifyOnly: recompute that run's snapshot, write nothing
   algorithm_version  text NOT NULL,
-  cause              jsonb NOT NULL,                          -- e.g. {"base":true}, {"centreCancelled": "C123:S2"}
+  cause              jsonb NOT NULL,                          -- {"base":true}, {"resolveExceptions":true}, {"verify":id}
   status             run_status NOT NULL,
   result_hash        bytea,                                   -- sha256 over the algorithm version and every placement
   total              int,                                     -- candidates in the snapshot
@@ -524,7 +526,9 @@ CREATE TABLE allocation_run (
   created_at         timestamptz NOT NULL,
   computed_at        timestamptz,
   finalised_at       timestamptz,
-  error              text,
+  error              text,                                    -- FAILED: CONFIG_CHANGED | CENTRE_INACTIVE |
+                                                              -- CAPACITY_CHECK_FAILED | SEAT_CONFLICT |
+                                                              -- RESULT_HASH_MISMATCH | DISCARDED, then details
   UNIQUE (exam_id, run_no),
   CHECK ((type = 'BASE') = (parent_run_id IS NULL)),
   CHECK (total IS NULL OR written <= total)
@@ -542,6 +546,7 @@ CREATE TABLE allocation (
   seat_kind          seat_kind NOT NULL,
   allocation_version int  NOT NULL,                           -- 1, 2, ... per candidate
   active             boolean NOT NULL,
+  from_released      boolean NOT NULL DEFAULT false,          -- resolution run took back a released ground-floor seat
   UNIQUE (candidate_id, exam_id, allocation_version)
 );
 CREATE UNIQUE INDEX one_active_seat ON allocation (candidate_id, exam_id) WHERE active;   -- INV 3
@@ -551,7 +556,7 @@ CREATE TABLE allocation_exception (
   candidate_id       uuid NOT NULL,
   run_id             uuid NOT NULL REFERENCES allocation_run(id),
   reason             text NOT NULL CHECK (reason IN ('NO_ACCESSIBLE_SEAT','NO_SEAT_IN_RANGE')),
-  resolved_run_id    uuid REFERENCES allocation_run(id),
+  resolved_run_id    uuid REFERENCES allocation_run(id),      -- the resolution run that seated the candidate
   PRIMARY KEY (candidate_id, run_id)
 );
 ```
@@ -563,6 +568,22 @@ chunks of 5,000. Each chunk is one transaction: allocation rows, exceptions, sea
 that dies resumes at `written` after recomputing the same placements from the stored snapshot (the result hash must
 match). Approval sets `FINALISED` and queues `PublishAllocations`, which adds one `AllocationChanged` per seat in
 batches that commit with `publish_cursor`.
+
+**Resolving exceptions (FR-ALLOC-009).** After the base run is finalised, the controller requests a resolution run
+(`type = 'DELTA'`, `parent_run_id` = the base run, algorithm `resolve-1`). Its snapshot is the unplaced candidates
+(open exceptions of finalised runs, no active seat) and the seats still free per centre-shift. In base sort order,
+accessibility candidates first, each takes the first free seat of the kind they need in the nearest district:
+preferences, then one proximity hop away, two, and so on, then any district the policy does not reach (code order).
+An accessibility candidate may take back a ground-floor seat the base run released, while general candidates have not
+used it (`from_released`). Seats go in as the candidate's next `allocation_version`; the exception gets
+`resolved_run_id`. Same chunking, resume, hashes, approval and publishing (reason `EXCEPTION_RESOLVED`) as a base run.
+
+**A run that cannot finish** ends `FAILED` instead of staying `RUNNING`: a capacity or status change of any
+centre-shift since the snapshot (`config_fingerprint`), a claim on an inactive centre-shift, or a seat check refusing a
+claim. The controller can also discard a queued, running or computed run (`POST .../runs/{runId}/discard`); a worker
+still writing stops at its next chunk (both take the run row lock first). Either way the run's seats, exceptions and
+resolutions are removed, and the seat counters are recomputed from the active seats that remain, so a finalised run's
+claims are kept and released ground-floor seats a resolution run took back are released again.
 
 ---
 

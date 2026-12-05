@@ -34,6 +34,7 @@ CREATE TABLE "allocation" (
 	"seat_kind" "seat_kind" NOT NULL,
 	"allocation_version" integer NOT NULL,
 	"active" boolean NOT NULL,
+	"from_released" boolean DEFAULT false NOT NULL,
 	CONSTRAINT "allocation_candidate_version" UNIQUE("candidate_id","exam_id","allocation_version")
 );
 --> statement-breakpoint
@@ -84,7 +85,8 @@ CREATE TABLE "allocation_snapshot" (
 	"candidate_count" integer NOT NULL,
 	"centre_shift_count" integer NOT NULL,
 	"snapshot_hash" "bytea" NOT NULL,
-	"object_key" text NOT NULL
+	"object_key" text NOT NULL,
+	"config_fingerprint" text NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "seat_counter" (

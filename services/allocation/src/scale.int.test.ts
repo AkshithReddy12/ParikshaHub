@@ -11,7 +11,7 @@ import { Outbox } from '@ph/platform/events';
 import { createTestDatabase } from '@ph/platform/testing';
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { requestRun } from './app.js';
+import { approveRun, requestRun } from './app.js';
 import { generateCandidates, insertCandidates, insertCapacity, readDemand } from './load.js';
 import { runAllocation } from './runs.js';
 import { allocationRun, tables } from './schema.js';
@@ -47,18 +47,36 @@ describe.skipIf(!COUNT)(`base run at scale (${COUNT} candidates)`, () => {
         const run = await database.db.transaction((tx) =>
           requestRun(tx, { outbox, clock }, { examId, verifyOnly: false, requestedBy: 'load' }),
         );
+        const worker = {
+          database,
+          clock,
+          outbox,
+          store: new MemorySnapshotStore(),
+          logger: createLogger({ service: 'scale', level: 'info' }),
+        };
         t = performance.now();
-        await runAllocation(
-          {
-            database,
-            clock,
-            outbox,
-            store: new MemorySnapshotStore(),
-            logger: createLogger({ service: 'scale', level: 'info' }),
-          },
-          run.id,
-        );
+        await runAllocation(worker, run.id);
         const runMs = performance.now() - t;
+        // Approve, then resolve the exceptions (FR-ALLOC-009): everyone ends with a seat.
+        await database.db.transaction((tx) => approveRun(tx, { outbox, clock }, run.id, 'load'));
+        const delta = await database.db.transaction((tx) =>
+          requestRun(
+            tx,
+            { outbox, clock },
+            { examId, resolveExceptions: true, requestedBy: 'load' },
+          ),
+        );
+        t = performance.now();
+        await runAllocation(worker, delta.id);
+        const resolveMs = performance.now() - t;
+        const [resolved] = await database.db
+          .select()
+          .from(allocationRun)
+          .where(eq(allocationRun.id, delta.id));
+        const { rows: unseated } = await database.pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM alloc_candidate c
+            WHERE NOT EXISTS (SELECT 1 FROM allocation a WHERE a.candidate_id = c.candidate_id AND a.active)`,
+        );
         const [done] = await database.db
           .select()
           .from(allocationRun)
@@ -75,11 +93,15 @@ describe.skipIf(!COUNT)(`base run at scale (${COUNT} candidates)`, () => {
             seedSeconds: Math.round(seedMs / 100) / 10,
             runSeconds: Math.round(runMs / 100) / 10,
             summary: done!.summary,
+            resolveSeconds: Math.round(resolveMs / 100) / 10,
+            resolution: resolved!.summary,
           })}\n`,
         );
         expect(done!.status).toBe('COMPUTED');
         expect(done!.written).toBe(COUNT);
         expect(rows[0]!.n).toBe(0);
+        expect(resolved!.status).toBe('COMPUTED');
+        expect(unseated[0]!.n).toBe(0);
         expect(runMs).toBeLessThan(10 * 60_000);
       } finally {
         await database.close();

@@ -57,8 +57,9 @@ hour later. `tests/e2e/scenario1-payment.e2e.test.ts` runs exactly this.
 `GET /api/v1/admin/catalog/centres`). As `demo.controller`, `POST /api/v1/admin/allocation/runs` with
 `{"examId":"EXAM-2026"}` queues a base run over every candidate whose fee is paid or waived; poll
 `GET /api/v1/admin/allocation/runs/{runId}`, read `GET /api/v1/admin/allocation/exceptions`, then
-`POST /api/v1/admin/allocation/runs/{runId}/approve` to send the seats out. docs/operations.md §2 has the 9 lakh load
-run. `tests/e2e/scenario2-allocation.e2e.test.ts` runs this through the stack.
+`POST /api/v1/admin/allocation/runs/{runId}/approve` to send the seats out. `{"examId":"EXAM-2026",
+"resolveExceptions":true}` then seats the unplaced candidates in the nearest free seats (approve it too).
+docs/operations.md §2 has the 9 lakh load run. `tests/e2e/scenario2-allocation.e2e.test.ts` runs this through the stack.
 
 ### Developing
 

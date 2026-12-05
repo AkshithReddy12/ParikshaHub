@@ -1,6 +1,12 @@
 import type { Clock, Database } from '@ph/platform';
-import { NonRetryableError, type Handler, type NewEvent, type Outbox } from '@ph/platform/events';
-import { and, asc, eq, gt, isNull, max } from 'drizzle-orm';
+import {
+  NonRetryableError,
+  type Handler,
+  type NewEvent,
+  type Outbox,
+  type Tx,
+} from '@ph/platform/events';
+import { and, asc, eq, gt, isNull, max, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import type pg from 'pg';
 import type { Logger } from 'pino';
@@ -8,7 +14,8 @@ import { v7 as uuidv7 } from 'uuid';
 import { z } from 'zod';
 import {
   ALGORITHM_VERSION,
-  allocate,
+  RESOLVE_VERSION,
+  compute,
   internPrefs,
   decodeSnapshot,
   encodeSnapshot,
@@ -118,11 +125,14 @@ export async function runAllocation(deps: WorkerDeps, runId: string): Promise<vo
     const run = await loadRun(deps, runId);
     if (TERMINAL.has(run.status)) return;
     const started = performance.now();
-    const snapshot = run.snapshotId
+    const input = run.snapshotId
       ? await loadSnapshot(deps, run.snapshotId)
       : await freeze(deps, run);
+    // Discarded by the controller while the input was being frozen.
+    if (!input) return;
+    const { snapshot, fingerprint } = input;
     const frozen = performance.now();
-    const result = allocate(snapshot);
+    const result = compute(snapshot);
     const computed = performance.now();
     deps.logger.info(
       {
@@ -163,7 +173,18 @@ export async function runAllocation(deps: WorkerDeps, runId: string): Promise<vo
         .where(and(eq(allocationRun.id, runId), isNull(allocationRun.resultHash)));
     }
     const { written } = await loadRun(deps, runId);
-    await writeChunks(deps, run, result, written);
+    try {
+      if (!(await writeChunks(deps, run, result, written, fingerprint))) {
+        deps.logger.info({ runId }, 'run was discarded while writing; stopped');
+        return;
+      }
+    } catch (err) {
+      // Retrying cannot help these: the run ends FAILED with its claims rolled back, so the exam is not blocked.
+      const reason = failureReason(err);
+      if (!reason) throw err;
+      await failRun(deps, await loadRun(deps, runId), reason);
+      return;
+    }
     await complete(deps, runId);
     deps.logger.info(
       { runId, writeMs: Math.round(performance.now() - computed), ...result.summary },
@@ -176,11 +197,48 @@ export async function runAllocation(deps: WorkerDeps, runId: string): Promise<vo
 
 const READ_PAGE = 50_000;
 
-/** Freezes the eligible candidates, active capacities and the latest proximity policy (FR-ALLOC-001). */
-async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
+interface FrozenInput {
+  readonly snapshot: Snapshot;
+  readonly fingerprint: string;
+}
+
+/** Status and capacities of every centre-shift of the exam, hashed (see allocation_snapshot.config_fingerprint). */
+const FINGERPRINT_SQL = `
+  SELECT encode(sha256(convert_to(coalesce(string_agg(
+           centre_shift_id || ':' || status || ':' || cap_general || ':' || cap_ground_floor || ':' || cap_scribe,
+           ',' ORDER BY centre_shift_id), ''), 'UTF8')), 'hex') AS f
+    FROM seat_counter WHERE exam_id = $1`;
+
+async function configFingerprint(client: pg.PoolClient, examId: string): Promise<string> {
+  const { rows } = await client.query<{ f: string }>(FINGERPRINT_SQL, [examId]);
+  return rows[0]!.f;
+}
+
+/**
+ * Unplaced candidates for a resolution run: an exception of a finalised run of the exam, not yet resolved, and no
+ * active seat.
+ */
+const UNPLACED_SQL = `
+  SELECT c.candidate_id, c.application_id, c.submitted_at, c.submitted_at::text AS at, c.district_prefs,
+         c.needs_ground_floor, c.needs_scribe
+    FROM allocation_exception e
+    JOIN allocation_run r ON r.id = e.run_id AND r.exam_id = $1 AND r.status = 'FINALISED'
+    JOIN alloc_candidate c ON c.candidate_id = e.candidate_id AND c.exam_id = $1
+   WHERE e.resolved_run_id IS NULL
+     AND NOT EXISTS (SELECT 1 FROM allocation a WHERE a.candidate_id = c.candidate_id AND a.exam_id = $1 AND a.active)
+   ORDER BY c.submitted_at, c.application_id`;
+
+/**
+ * Freezes the run's input (FR-ALLOC-001). A base run: the eligible candidates, active capacities and the latest
+ * proximity policy. A resolution run: the unplaced candidates and the seats still free. Undefined if the run was
+ * discarded meanwhile.
+ */
+async function freeze(deps: WorkerDeps, run: RunRow): Promise<FrozenInput | undefined> {
   const { pool, db } = deps.database;
   const client = await pool.connect();
+  const resolve = run.type === 'DELTA';
   let snapshot: Snapshot;
+  let fingerprint: string;
   try {
     // One consistent view across every page.
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -197,14 +255,16 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
         needs_ground_floor: boolean;
         needs_scribe: boolean;
       }>(
-        `SELECT candidate_id, application_id, submitted_at, submitted_at::text AS at, district_prefs,
-                needs_ground_floor, needs_scribe
-           FROM alloc_candidate
-          WHERE exam_id = $1 AND fee_settled
-            AND ($2::timestamptz IS NULL OR (submitted_at, application_id) > ($2::timestamptz, $3::uuid))
-          ORDER BY submitted_at, application_id
-          LIMIT ${READ_PAGE}`,
-        [run.examId, cursor?.at ?? null, cursor?.applicationId ?? null],
+        resolve
+          ? UNPLACED_SQL
+          : `SELECT candidate_id, application_id, submitted_at, submitted_at::text AS at, district_prefs,
+                    needs_ground_floor, needs_scribe
+               FROM alloc_candidate
+              WHERE exam_id = $1 AND fee_settled
+                AND ($2::timestamptz IS NULL OR (submitted_at, application_id) > ($2::timestamptz, $3::uuid))
+              ORDER BY submitted_at, application_id
+              LIMIT ${READ_PAGE}`,
+        resolve ? [run.examId] : [run.examId, cursor?.at ?? null, cursor?.applicationId ?? null],
       );
       for (const r of rows) {
         candidates.push({
@@ -216,7 +276,7 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
           scribe: r.needs_scribe,
         });
       }
-      if (rows.length < READ_PAGE) break;
+      if (resolve || rows.length < READ_PAGE) break;
       const last = rows.at(-1)!;
       cursor = { at: last.at, applicationId: last.application_id };
     }
@@ -228,11 +288,21 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
       cap_general: number;
       cap_ground_floor: number;
       cap_scribe: number;
+      released: number;
     }>(
-      `SELECT centre_shift_id, district_code, centre_code, shift_id, cap_general, cap_ground_floor, cap_scribe
-         FROM seat_counter WHERE exam_id = $1 AND status = 'ACTIVE'`,
+      resolve
+        ? // Seats still free. Released ground-floor seats count as general until a resolution run takes one back.
+          `SELECT centre_shift_id, district_code, centre_code, shift_id,
+                  cap_general + released_gf_to_general - used_general AS cap_general,
+                  cap_ground_floor - used_ground_floor - released_gf_to_general AS cap_ground_floor,
+                  cap_scribe - used_scribe AS cap_scribe, released_gf_to_general AS released
+             FROM seat_counter WHERE exam_id = $1 AND status = 'ACTIVE'`
+        : `SELECT centre_shift_id, district_code, centre_code, shift_id, cap_general, cap_ground_floor, cap_scribe,
+                  0 AS released
+             FROM seat_counter WHERE exam_id = $1 AND status = 'ACTIVE'`,
       [run.examId],
     );
+    fingerprint = await configFingerprint(client, run.examId);
     const version = await client.query<{ v: number | null }>(
       'SELECT max(version) AS v FROM alloc_proximity',
     );
@@ -244,7 +314,7 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
     await client.query('COMMIT');
     snapshot = {
       examId: run.examId,
-      algorithmVersion: ALGORITHM_VERSION,
+      algorithmVersion: resolve ? RESOLVE_VERSION : ALGORITHM_VERSION,
       proximityVersion,
       proximity: Object.fromEntries(policy.rows.map((r) => [r.district_code, r.nearby])),
       centreShifts: counters.rows.map((r) => ({
@@ -255,6 +325,7 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
         generalSeats: r.cap_general,
         groundFloorSeats: r.cap_ground_floor,
         scribeSlots: r.cap_scribe,
+        ...(resolve ? { releasedGroundFloor: r.released } : {}),
       })),
       candidates,
     };
@@ -270,7 +341,7 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
   const snapshotId = run.id;
   const objectKey = `snapshots/${snapshotId}.json.gz`;
   await deps.store.put(objectKey, gzipped);
-  await db.transaction(async (tx) => {
+  const moved = await db.transaction(async (tx) => {
     await tx
       .insert(allocationSnapshot)
       .values({
@@ -282,6 +353,7 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
         centreShiftCount: snapshot.centreShifts.length,
         snapshotHash: hash,
         objectKey,
+        configFingerprint: fingerprint,
       })
       .onConflictDoUpdate({
         target: allocationSnapshot.id,
@@ -291,17 +363,25 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<Snapshot> {
           candidateCount: snapshot.candidates.length,
           centreShiftCount: snapshot.centreShifts.length,
           snapshotHash: hash,
+          configFingerprint: fingerprint,
         },
       });
-    await tx
+    return tx
       .update(allocationRun)
       .set({ snapshotId, status: 'RUNNING', total: snapshot.candidates.length })
-      .where(and(eq(allocationRun.id, run.id), isNull(allocationRun.snapshotId)));
+      .where(
+        and(
+          eq(allocationRun.id, run.id),
+          isNull(allocationRun.snapshotId),
+          eq(allocationRun.status, 'QUEUED'),
+        ),
+      )
+      .returning({ id: allocationRun.id });
   });
-  return snapshot;
+  return moved.length ? { snapshot, fingerprint } : undefined;
 }
 
-async function loadSnapshot(deps: WorkerDeps, snapshotId: string): Promise<Snapshot> {
+async function loadSnapshot(deps: WorkerDeps, snapshotId: string): Promise<FrozenInput> {
   const [row] = await deps.database.db
     .select()
     .from(allocationSnapshot)
@@ -309,40 +389,70 @@ async function loadSnapshot(deps: WorkerDeps, snapshotId: string): Promise<Snaps
   if (!row) throw new NonRetryableError(`snapshot ${snapshotId} is not recorded`);
   const bytes = await deps.store.get(row.objectKey);
   if (!bytes) throw new Error(`snapshot object ${row.objectKey} is missing`);
-  return decodeSnapshot(bytes, row.snapshotHash);
+  return {
+    snapshot: decodeSnapshot(bytes, row.snapshotHash),
+    fingerprint: row.configFingerprint,
+  };
 }
 
 // ------------------------------------------------------------------ Writing
 
+/** A run that retrying cannot finish; `code` goes into the run's error (operations.md §2). */
+export class RunFailure extends Error {
+  constructor(
+    readonly code: 'CONFIG_CHANGED' | 'CENTRE_INACTIVE' | 'CAPACITY_CHECK_FAILED' | 'SEAT_CONFLICT',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** The error text for a run that cannot finish, or undefined for errors worth retrying (connections, timeouts). */
+function failureReason(err: unknown): string | undefined {
+  if (err instanceof RunFailure) return `${err.code}: ${err.message}`;
+  const pgError = err as { code?: string; constraint?: string; message?: string };
+  if (pgError.code === '23514') {
+    return `CAPACITY_CHECK_FAILED: seat claim refused by ${pgError.constraint ?? 'a seat check'}`;
+  }
+  if (pgError.code === '23505') {
+    return `SEAT_CONFLICT: ${pgError.constraint ?? 'unique'} (${pgError.message ?? ''})`;
+  }
+  return undefined;
+}
+
 /**
  * Writes placements [from, total) in chunks. Each chunk is one transaction: the allocation rows, the exceptions, the
  * seat counter claims (checked by the database, invariant 2), and the run's `written` counter. The chunk where pass 2
- * starts first releases unused ground-floor seats to general capacity (D-03 step 3).
+ * starts first releases unused ground-floor seats to general capacity (D-03 step 3; base runs only). False if the run
+ * was discarded meanwhile.
  */
 async function writeChunks(
   deps: WorkerDeps,
   run: RunRow,
   result: AllocationResult,
   from: number,
-): Promise<void> {
+  fingerprint: string,
+): Promise<boolean> {
   const size = deps.chunkSize ?? 5_000;
   const total = result.placements.length;
+  const base = run.type === 'BASE';
   let start = from;
   while (start < total) {
     const limit = start < result.pass1Count ? result.pass1Count : total;
     const end = Math.min(start + size, limit);
-    await writeChunk(deps, run, result, start, end);
+    if (!(await writeChunk(deps, run, result, start, end, fingerprint))) return false;
     start = end;
     await deps.onChunkCommitted?.(end, total);
   }
-  // A run where every candidate needed an accessible seat never reaches pass 2; release for the record.
-  if (result.pass1Count === total) {
+  // A base run where every candidate needed an accessible seat never reaches pass 2; release for the record.
+  if (base && result.pass1Count === total) {
     await deps.database.pool.query(
       `UPDATE seat_counter SET released_gf_to_general = cap_ground_floor - used_ground_floor
         WHERE exam_id = $1 AND status = 'ACTIVE'`,
       [run.examId],
     );
   }
+  return true;
 }
 
 async function writeChunk(
@@ -351,23 +461,51 @@ async function writeChunk(
   result: AllocationResult,
   start: number,
   end: number,
-): Promise<void> {
+  fingerprint: string,
+): Promise<boolean> {
+  const base = run.type === 'BASE';
   const chunk = result.placements.slice(start, end);
   const seats = chunk.filter((p) => p.centreShiftId !== null);
   const misses = chunk.filter((p) => p.reason !== null);
-  const claims = new Map<string, { general: number; groundFloor: number; scribe: number }>();
+  const claims = new Map<
+    string,
+    { general: number; groundFloor: number; scribe: number; reclaimed: number }
+  >();
   for (const p of seats) {
-    const c = claims.get(p.centreShiftId!) ?? { general: 0, groundFloor: 0, scribe: 0 };
+    const c = claims.get(p.centreShiftId!) ?? {
+      general: 0,
+      groundFloor: 0,
+      scribe: 0,
+      reclaimed: 0,
+    };
     if (p.seatKind === 'GENERAL') c.general++;
     else c.groundFloor++;
     if (p.seatKind === 'SCRIBE') c.scribe++;
+    if (p.fromReleased) c.reclaimed++;
     claims.set(p.centreShiftId!, c);
   }
 
   const client = await deps.database.pool.connect();
   try {
     await client.query('BEGIN');
-    if (start === result.pass1Count) {
+    // The run row first, as the controller's discard does, so the two never deadlock on seat counters.
+    const { rows: state } = await client.query<{ status: string; written: number }>(
+      'SELECT status, written FROM allocation_run WHERE id = $1 FOR UPDATE',
+      [run.id],
+    );
+    if (state[0]?.status !== 'RUNNING') {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    if (state[0].written !== start) throw new Error('another worker wrote this chunk; stopping');
+    // The capacities the result was computed from must still hold (a cut or a cancellation fails the run).
+    if ((await configFingerprint(client, run.examId)) !== fingerprint) {
+      throw new RunFailure(
+        'CONFIG_CHANGED',
+        'a centre-shift capacity or status changed after the snapshot was frozen',
+      );
+    }
+    if (base && start === result.pass1Count) {
       await client.query(
         `UPDATE seat_counter SET released_gf_to_general = cap_ground_floor - used_ground_floor
           WHERE exam_id = $1 AND status = 'ACTIVE'`,
@@ -375,10 +513,17 @@ async function writeChunk(
       );
     }
     if (seats.length) {
+      // A base run is every candidate's first seat; a resolution run gives the next version.
+      const version = base
+        ? '1'
+        : `coalesce((SELECT max(p.allocation_version) FROM allocation p
+                      WHERE p.candidate_id = u.candidate_id AND p.exam_id = $2), 0) + 1`;
       await client.query(
-        `INSERT INTO allocation (id, run_id, candidate_id, exam_id, centre_shift_id, seat_kind, allocation_version, active)
-         SELECT u.id, $1, u.candidate_id, $2, u.centre_shift_id, u.seat_kind::seat_kind, 1, true
-           FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[]) AS u(id, candidate_id, centre_shift_id, seat_kind)`,
+        `INSERT INTO allocation
+           (id, run_id, candidate_id, exam_id, centre_shift_id, seat_kind, allocation_version, active, from_released)
+         SELECT u.id, $1, u.candidate_id, $2, u.centre_shift_id, u.seat_kind::seat_kind, ${version}, true, u.reclaimed
+           FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::boolean[])
+             AS u(id, candidate_id, centre_shift_id, seat_kind, reclaimed)`,
         [
           run.id,
           run.examId,
@@ -386,6 +531,7 @@ async function writeChunk(
           seats.map((p) => p.candidateId),
           seats.map((p) => p.centreShiftId),
           seats.map((p) => p.seatKind),
+          seats.map((p) => p.fromReleased === true),
         ],
       );
       const ids = [...claims.keys()];
@@ -393,23 +539,38 @@ async function writeChunk(
         `UPDATE seat_counter s
             SET used_general = s.used_general + v.general,
                 used_ground_floor = s.used_ground_floor + v.ground_floor,
-                used_scribe = s.used_scribe + v.scribe
-           FROM unnest($1::text[], $2::int[], $3::int[], $4::int[]) AS v(id, general, ground_floor, scribe)
+                used_scribe = s.used_scribe + v.scribe,
+                released_gf_to_general = s.released_gf_to_general - v.reclaimed
+           FROM unnest($1::text[], $2::int[], $3::int[], $4::int[], $5::int[])
+             AS v(id, general, ground_floor, scribe, reclaimed)
           WHERE s.centre_shift_id = v.id AND s.status = 'ACTIVE'`,
         [
           ids,
           ids.map((id) => claims.get(id)!.general),
           ids.map((id) => claims.get(id)!.groundFloor),
           ids.map((id) => claims.get(id)!.scribe),
+          ids.map((id) => claims.get(id)!.reclaimed),
         ],
       );
       if (updated.rowCount !== ids.length) {
-        throw new Error(
+        throw new RunFailure(
+          'CENTRE_INACTIVE',
           'a centre-shift in the snapshot is no longer active; the run cannot claim it',
         );
       }
+      if (!base) {
+        // The seated candidates' exceptions are resolved by this run (undone if it is discarded).
+        await client.query(
+          `UPDATE allocation_exception e SET resolved_run_id = $1
+             FROM allocation_run r
+            WHERE r.id = e.run_id AND r.exam_id = $2 AND e.resolved_run_id IS NULL
+              AND e.candidate_id = ANY($3::uuid[])`,
+          [run.id, run.examId, seats.map((p) => p.candidateId)],
+        );
+      }
     }
-    if (misses.length) {
+    // A resolution run leaves the candidates it cannot place on their existing exception.
+    if (base && misses.length) {
       await client.query(
         `INSERT INTO allocation_exception (candidate_id, run_id, reason)
          SELECT u.candidate_id, $1, u.reason FROM unnest($2::uuid[], $3::text[]) AS u(candidate_id, reason)`,
@@ -420,12 +581,9 @@ async function writeChunk(
         misses.map((p) => exceptionRaised(run, p)),
       );
     }
-    const progressed = await client.query(
-      'UPDATE allocation_run SET written = $3 WHERE id = $1 AND written = $2',
-      [run.id, start, end],
-    );
-    if (progressed.rowCount !== 1) throw new Error('another worker wrote this chunk; stopping');
+    await client.query('UPDATE allocation_run SET written = $2 WHERE id = $1', [run.id, end]);
     await client.query('COMMIT');
+    return true;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
@@ -462,6 +620,7 @@ async function complete(deps: WorkerDeps, runId: string): Promise<void> {
         examId: run.examId,
         runNo: run.runNo,
         type: run.type,
+        parentRunId: run.parentRunId,
         snapshotHash: snapshot?.hash.toString('hex'),
         algorithmVersion: run.algorithmVersion,
         resultHash: run.resultHash?.toString('hex'),
@@ -475,28 +634,55 @@ async function complete(deps: WorkerDeps, runId: string): Promise<void> {
 /** A run that cannot finish: its rows and seat claims are removed, so the exam can be run again. */
 async function failRun(deps: WorkerDeps, run: RunRow, error: string): Promise<void> {
   deps.logger.error({ runId: run.id, error }, 'allocation run failed');
-  const client = await deps.database.pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query('DELETE FROM allocation WHERE run_id = $1', [run.id]);
-    await client.query('DELETE FROM allocation_exception WHERE run_id = $1', [run.id]);
-    // The base run is the only writer of seat claims for its exam.
-    await client.query(
-      `UPDATE seat_counter SET used_general = 0, used_ground_floor = 0, used_scribe = 0, released_gf_to_general = 0
-        WHERE exam_id = $1`,
-      [run.examId],
+  await deps.database.db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select()
+      .from(allocationRun)
+      .where(eq(allocationRun.id, run.id))
+      .for('update');
+    if (locked && ROLLBACKABLE.has(locked.status)) await rollBackRun(tx, locked, error);
+  });
+}
+
+/** Runs that can still be failed or discarded; a finalised run's seats are the candidates' and stay. */
+export const ROLLBACKABLE = new Set(['QUEUED', 'RUNNING', 'COMPUTED']);
+
+/**
+ * Ends a run FAILED and takes back everything it wrote: its seats, exceptions and resolutions. The seat counters are
+ * recomputed from the active seats that remain (other runs' claims, finalised ones included, are kept), and ground-
+ * floor seats a resolution run took back are released again. The caller holds the run row lock.
+ */
+export async function rollBackRun(tx: Tx, run: RunRow, error: string): Promise<void> {
+  if (!run.verifyOf) {
+    await tx.execute(sql`
+      UPDATE seat_counter s
+         SET used_general = coalesce(a.general, 0),
+             used_ground_floor = coalesce(a.ground_floor, 0),
+             used_scribe = coalesce(a.scribe, 0),
+             released_gf_to_general = CASE WHEN ${run.type} = 'BASE' THEN 0
+                                           ELSE s.released_gf_to_general + coalesce(r.reclaimed, 0) END
+        FROM seat_counter k
+        LEFT JOIN (SELECT centre_shift_id,
+                          count(*) FILTER (WHERE seat_kind = 'GENERAL') AS general,
+                          count(*) FILTER (WHERE seat_kind <> 'GENERAL') AS ground_floor,
+                          count(*) FILTER (WHERE seat_kind = 'SCRIBE') AS scribe
+                     FROM allocation
+                    WHERE exam_id = ${run.examId} AND active AND run_id <> ${run.id}
+                    GROUP BY centre_shift_id) a ON a.centre_shift_id = k.centre_shift_id
+        LEFT JOIN (SELECT centre_shift_id, count(*) AS reclaimed
+                     FROM allocation WHERE run_id = ${run.id} AND from_released
+                    GROUP BY centre_shift_id) r ON r.centre_shift_id = k.centre_shift_id
+       WHERE s.centre_shift_id = k.centre_shift_id AND k.exam_id = ${run.examId}`);
+    await tx.execute(sql`DELETE FROM allocation WHERE run_id = ${run.id}`);
+    await tx.execute(
+      sql`UPDATE allocation_exception SET resolved_run_id = NULL WHERE resolved_run_id = ${run.id}`,
     );
-    await client.query(
-      `UPDATE allocation_run SET status = 'FAILED', error = $2, written = 0 WHERE id = $1`,
-      [run.id, error],
-    );
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw err;
-  } finally {
-    client.release();
+    await tx.execute(sql`DELETE FROM allocation_exception WHERE run_id = ${run.id}`);
   }
+  await tx
+    .update(allocationRun)
+    .set({ status: 'FAILED', error, written: 0 })
+    .where(eq(allocationRun.id, run.id));
 }
 
 /** verifyOnly: the recomputation of a finalised snapshot must match its result hash; nothing else is written. */
@@ -575,7 +761,7 @@ export async function publishAllocations(deps: WorkerDeps, runId: string): Promi
             centreShiftId: a.centreShiftId,
             seatKind: a.seatKind,
             active: a.active,
-            reason: 'BASE_RUN',
+            reason: run.type === 'BASE' ? 'BASE_RUN' : 'EXCEPTION_RESOLVED',
           },
         })),
       );

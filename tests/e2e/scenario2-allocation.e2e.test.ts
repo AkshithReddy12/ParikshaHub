@@ -3,8 +3,9 @@ import { describe, expect, it } from 'vitest';
 
 /**
  * Scenario 2 through the running stack: the catalog's 450 demo centres reach allocation as events; the controller
- * runs the base allocation, approves it, and a verifyOnly run recomputes the same result hash. Re-runnable on the same
- * stack: an existing base run is approved or verified instead of requested again.
+ * runs the base allocation, approves it, resolves the exceptions with a resolution run, and a verifyOnly run
+ * recomputes the same result hash. Re-runnable on the same stack: an existing base run is approved or verified instead
+ * of requested again.
  */
 const BASE = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
 const PASSWORD = process.env.DEMO_PASSWORD ?? 'parikshahub-demo';
@@ -13,6 +14,7 @@ const EXAM = 'EXAM-2026';
 interface Run {
   runId: string;
   type: string;
+  parentRunId: string | null;
   status: string;
   verifyOf: string | null;
   resultHash: string | null;
@@ -88,11 +90,16 @@ describe('Scenario 2: base allocation run', () => {
       (await api<Run[]>(`/admin/allocation/runs?examId=${EXAM}`, { headers: controller })).body;
     const run = async (id: string) =>
       (await api<Run>(`/admin/allocation/runs/${id}`, { headers: controller })).body;
-    const request = (verifyOnly: boolean) =>
+    const request = (verifyOnly: boolean, resolveExceptions = false) =>
       api<Run>('/admin/allocation/runs', {
         method: 'POST',
         headers: { ...controller, 'idempotency-key': randomUUID() },
-        body: JSON.stringify({ examId: EXAM, verifyOnly }),
+        body: JSON.stringify({ examId: EXAM, verifyOnly, resolveExceptions }),
+      });
+    const approve = (id: string) =>
+      api<Run>(`/admin/allocation/runs/${id}/approve`, {
+        method: 'POST',
+        headers: { ...controller, 'idempotency-key': randomUUID() },
       });
     const settled = (id: string) =>
       waitFor(`run ${id}`, async () => {
@@ -117,15 +124,37 @@ describe('Scenario 2: base allocation run', () => {
     expect((await request(false)).status).toBe(409);
 
     if (base.status === 'COMPUTED') {
-      const approved = await api<Run>(`/admin/allocation/runs/${base.runId}/approve`, {
-        method: 'POST',
-        headers: { ...controller, 'idempotency-key': randomUUID() },
-      });
-      expect(approved.body.status).toBe('FINALISED');
+      expect((await approve(base.runId)).body.status).toBe('FINALISED');
     }
     await waitFor('AllocationChanged for every seat', async () =>
       (await run(base.runId)).published ? true : undefined,
     );
+
+    // FR-ALLOC-009: a resolution run seats the exceptions in the nearest free seats (or a leftover one finishes).
+    const open = (await runs()).find(
+      (r) =>
+        r.type === 'DELTA' && !r.verifyOf && ['QUEUED', 'RUNNING', 'COMPUTED'].includes(r.status),
+    );
+    let delta: Run;
+    if (open) {
+      delta = await settled(open.runId);
+    } else {
+      const queued = await request(false, true);
+      expect(queued.status).toBe(202);
+      expect(queued.body).toMatchObject({ type: 'DELTA', parentRunId: base.runId });
+      delta = await settled(queued.body.runId);
+    }
+    expect(delta.status).toBe('COMPUTED');
+    expect(delta.exceptions).toBe(0);
+    expect((await approve(delta.runId)).body.status).toBe('FINALISED');
+    await waitFor('AllocationChanged for every resolved seat', async () =>
+      (await run(delta.runId)).published ? true : undefined,
+    );
+    const exceptions = await api<{ items: unknown[] }>(
+      `/admin/allocation/exceptions?examId=${EXAM}`,
+      { headers: controller },
+    );
+    expect(exceptions.body.items).toEqual([]);
 
     // Invariant 2 as the controller sees it.
     for (const s of (await seats()).body) {

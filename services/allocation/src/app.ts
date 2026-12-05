@@ -16,11 +16,13 @@ import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { Express, Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { ALGORITHM_VERSION } from './allocate.js';
+import { ALGORITHM_VERSION, RESOLVE_VERSION } from './allocate.js';
 import {
   QUEUES,
+  ROLLBACKABLE,
   nextRunNo,
   publishJob,
+  rollBackRun,
   runJob,
   type AllocationDatabase,
   type RunRow,
@@ -45,10 +47,26 @@ export interface AllocationDeps {
 
 const PAGE = 500;
 
-const runBody = z.object({
-  examId: z.string().min(1).max(64),
-  verifyOnly: z.boolean().default(false),
-});
+const runBody = z
+  .object({
+    examId: z.string().min(1).max(64),
+    /** Recompute a finalised run's snapshot and compare hashes (the base run unless `runId` names another). */
+    verifyOnly: z.boolean().default(false),
+    runId: z.uuid().optional(),
+    /** A resolution run: seat the exceptions of the finalised runs in the nearest free seats (FR-ALLOC-009). */
+    resolveExceptions: z.boolean().default(false),
+  })
+  .refine((b) => !(b.verifyOnly && b.resolveExceptions), {
+    message: 'verifyOnly and resolveExceptions cannot be combined',
+  })
+  .refine((b) => b.verifyOnly || b.runId === undefined, {
+    message: 'runId names the run to verify; it needs verifyOnly',
+  });
+
+export type RunRequest = Omit<z.input<typeof runBody>, 'examId'> & {
+  examId: string;
+  requestedBy: string;
+};
 
 export function runView(run: RunRow, snapshotHash?: Buffer | null) {
   return {
@@ -57,6 +75,7 @@ export function runView(run: RunRow, snapshotHash?: Buffer | null) {
     runNo: run.runNo,
     type: run.type,
     status: run.status,
+    parentRunId: run.parentRunId,
     verifyOf: run.verifyOf,
     snapshotHash: snapshotHash?.toString('hex') ?? null,
     algorithmVersion: run.algorithmVersion,
@@ -75,49 +94,71 @@ export function runView(run: RunRow, snapshotHash?: Buffer | null) {
 }
 
 /**
- * Queues a base run for an exam, or with `verifyOnly` a recomputation of the finalised run's snapshot (FR-ALLOC-005,
- * 007). The snapshot is frozen by the worker when it starts the run. Answers 409 when the exam already has a base
- * run that has not failed: a second base run after finalisation needs explicit approval (not offered yet).
+ * Queues a run for an exam (FR-ALLOC-005, 007, 009): a base run; with `resolveExceptions` a resolution run (a delta
+ * run whose parent is the finalised base run); or with `verifyOnly` a recomputation of a finalised run's snapshot. The
+ * snapshot is frozen by the worker when it starts the run. Answers 409 when the exam already has a base run that has
+ * not failed (a second base run after finalisation needs explicit approval, not offered yet), when a resolution run
+ * is asked for before the base run is finalised, or while another resolution run is not yet finalised or discarded.
  */
 export async function requestRun(
   tx: Tx,
   deps: Pick<AllocationDeps, 'outbox' | 'clock'>,
-  input: { examId: string; verifyOnly: boolean; requestedBy: string },
+  input: RunRequest,
 ): Promise<RunRow> {
   // One request per exam at a time, so run numbers and the one-base-run rule never race.
   await tx.execute(
     sql`SELECT pg_advisory_xact_lock(hashtext(${`allocation-runs:${input.examId}`}))`,
   );
-  const live = await tx
+  const runs = await tx
     .select()
     .from(allocationRun)
-    .where(
-      and(
-        eq(allocationRun.examId, input.examId),
-        eq(allocationRun.type, 'BASE'),
-        isNull(allocationRun.verifyOf),
-        ne(allocationRun.status, 'FAILED'),
-      ),
-    );
-  const base = live[0];
-  const id = randomUUID();
+    .where(and(eq(allocationRun.examId, input.examId), isNull(allocationRun.verifyOf)));
+  const base = runs.find((r) => r.type === 'BASE' && r.status !== 'FAILED');
+  const common = {
+    id: randomUUID(),
+    examId: input.examId,
+    runNo: await nextRunNo(tx, input.examId),
+    status: 'QUEUED' as const,
+    requestedBy: input.requestedBy,
+    createdAt: deps.clock.now(),
+  };
   let values: typeof allocationRun.$inferInsert;
   if (input.verifyOnly) {
-    if (base?.status !== 'FINALISED' || !base.snapshotId) {
-      throw new HttpError(409, 'NO_FINALISED_RUN', 'There is no finalised base run to verify');
+    const target = input.runId ? runs.find((r) => r.id === input.runId) : base;
+    if (target?.status !== 'FINALISED' || !target.snapshotId) {
+      throw new HttpError(409, 'NO_FINALISED_RUN', 'There is no finalised run to verify');
     }
     values = {
-      id,
-      examId: input.examId,
-      runNo: await nextRunNo(tx, input.examId),
-      type: 'BASE',
-      snapshotId: base.snapshotId,
-      verifyOf: base.id,
-      algorithmVersion: ALGORITHM_VERSION,
-      cause: { verify: base.id },
-      status: 'QUEUED',
-      requestedBy: input.requestedBy,
-      createdAt: deps.clock.now(),
+      ...common,
+      type: target.type,
+      parentRunId: target.parentRunId,
+      snapshotId: target.snapshotId,
+      verifyOf: target.id,
+      algorithmVersion: target.algorithmVersion,
+      cause: { verify: target.id },
+    };
+  } else if (input.resolveExceptions) {
+    if (base?.status !== 'FINALISED') {
+      throw new HttpError(
+        409,
+        'NO_FINALISED_RUN',
+        'Exceptions are resolved after the base run is finalised',
+      );
+    }
+    const open = runs.find((r) => r.type === 'DELTA' && ROLLBACKABLE.has(r.status));
+    if (open) {
+      throw new HttpError(
+        409,
+        'RUN_IN_PROGRESS',
+        `Resolution run ${open.runNo} is ${open.status}; approve or discard it first`,
+      );
+    }
+    values = {
+      ...common,
+      type: 'DELTA',
+      parentRunId: base.id,
+      algorithmVersion: RESOLVE_VERSION,
+      cause: { resolveExceptions: true },
     };
   } else {
     if (base) {
@@ -130,23 +171,39 @@ export async function requestRun(
       );
     }
     values = {
-      id,
-      examId: input.examId,
-      runNo: await nextRunNo(tx, input.examId),
+      ...common,
       type: 'BASE',
       algorithmVersion: ALGORITHM_VERSION,
       cause: { base: true },
-      status: 'QUEUED',
-      requestedBy: input.requestedBy,
-      createdAt: deps.clock.now(),
     };
   }
   const [run] = await tx.insert(allocationRun).values(values).returning();
-  await deps.outbox.addJob(tx, QUEUES.runs, runJob(id));
+  await deps.outbox.addJob(tx, QUEUES.runs, runJob(run!.id));
   return run!;
 }
 
-/** Finalises a computed base run and queues its AllocationChanged events. Approving twice changes nothing. */
+/**
+ * Discards a run that is queued, running or computed (never a finalised one): it ends FAILED and its seat claims,
+ * exceptions and resolutions are rolled back, so the exam can be run again. A worker still writing the run stops at
+ * its next chunk. Discarding twice changes nothing.
+ */
+export async function discardRun(tx: Tx, runId: string, by: string): Promise<RunRow> {
+  const [run] = await tx
+    .select()
+    .from(allocationRun)
+    .where(eq(allocationRun.id, runId))
+    .for('update');
+  if (!run) throw notFound();
+  if (run.status === 'FAILED') return run;
+  if (!ROLLBACKABLE.has(run.status)) {
+    throw new HttpError(409, 'RUN_NOT_DISCARDABLE', `A ${run.status} run cannot be discarded`);
+  }
+  await rollBackRun(tx, run, `DISCARDED: by ${by}`);
+  const [discarded] = await tx.select().from(allocationRun).where(eq(allocationRun.id, runId));
+  return discarded!;
+}
+
+/** Finalises a computed run and queues its AllocationChanged events. Approving twice changes nothing. */
 export async function approveRun(
   tx: Tx,
   deps: Pick<AllocationDeps, 'outbox' | 'clock'>,
@@ -243,6 +300,23 @@ export function buildAllocation(deps: AllocationDeps): Express {
           ),
         );
         deps.onCommitted?.();
+        res.status(result.statusCode).json(result.body);
+      });
+
+      app.post('/admin/allocation/runs/:runId/discard', controller, async (req, res) => {
+        const runId = z.uuid().safeParse(req.params.runId);
+        if (!runId.success) throw notFound();
+        const key = requireIdempotencyKey(req.get('idempotency-key'));
+        const result = await db.transaction((tx) =>
+          idempotent(
+            tx,
+            { scope: `allocation:${userId(req)}`, key, request: { discard: runId.data }, clock },
+            async () => {
+              const run = await discardRun(tx, runId.data, userId(req));
+              return { statusCode: 200, body: runView(run) };
+            },
+          ),
+        );
         res.status(result.statusCode).json(result.body);
       });
 

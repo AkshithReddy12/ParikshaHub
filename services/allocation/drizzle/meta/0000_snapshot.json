@@ -1,5 +1,5 @@
 {
-  "id": "13e2e254-00be-4bb0-a6f5-e43772356a9e",
+  "id": "54feecb2-b777-4f58-b616-eb1b80b61d23",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -208,6 +208,13 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": true
+        },
+        "from_released": {
+          "name": "from_released",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {
@@ -621,6 +628,12 @@
         },
         "object_key": {
           "name": "object_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "config_fingerprint": {
+          "name": "config_fingerprint",
           "type": "text",
           "primaryKey": false,
           "notNull": true

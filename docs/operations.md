@@ -138,16 +138,30 @@ which covers this demo for the review period. A budget alarm at $20 is set on th
    `GET /api/v1/admin/allocation/runs/{runId}` (`written` / `total` show progress) until `COMPUTED`.
 3. Check `summary` and `GET /api/v1/admin/allocation/exceptions`, then approve:
    `POST /api/v1/admin/allocation/runs/{runId}/approve`. Only then are the `AllocationChanged` events sent.
-4. `{"examId":..., "verifyOnly": true}` later recomputes the finalised snapshot and must give the same result hash.
+4. Resolve the exceptions: `POST /api/v1/admin/allocation/runs {"examId":..., "resolveExceptions": true}` seats each
+   unplaced candidate in the nearest free seat (proximity hops from their preferences); approve it the same way.
+5. `{"examId":..., "verifyOnly": true}` later recomputes the finalised snapshot and must give the same result hash
+   (`"runId"` names a resolution run to verify instead of the base run).
 
 If the worker dies mid-run, the job is redelivered and resumes after the last committed chunk; nothing to do by hand.
+A run that cannot finish ends `FAILED` with a reason code in `error` and its claims rolled back: `CONFIG_CHANGED`
+(a centre-shift's capacity or status changed after the snapshot), `CENTRE_INACTIVE`, `CAPACITY_CHECK_FAILED`,
+`SEAT_CONFLICT`. Request a new run. A run stuck for any other reason (e.g. its job dead-lettered) can be discarded by
+the controller: `POST /api/v1/admin/allocation/runs/{runId}/discard` (not a finalised run).
+
+The base run's exceptions are a property of the demo data, not of the algorithm: the load generator skews demand
+towards city districts (some first preferences ask for twice their seats), so 3,222 candidates find no seat in their
+three preferences or the districts next to them, although the demo has 9.4 lakh seats for 9 lakh candidates. The
+resolution run seats them further away.
 
 Measured on a laptop (Windows, Docker Desktop, the whole stack running), 9 lakh candidates against the demo catalog
-(9.4 lakh seats), through the API: snapshot 20 s, compute 2 s, chunked writes 69 s, so the run is `COMPUTED` in 92 s
-against the 10-minute budget; after approval the 8.97 lakh `AllocationChanged` events are in the outbox 123 s later.
-The worker peaked at 463 MB (`NODE_OPTIONS=--max-old-space-size=512`, inside the 768 MB workers budget). Result:
-8,96,778 seated (87.8% first preference, 1.9% a nearby district), every accessibility candidate seated, 3,222 listed as
-`NO_SEAT_IN_RANGE`. The run alone, without the stack: `ALLOC_LOAD=900000 pnpm exec vitest run --project integration
+(9.4 lakh seats), through the API: snapshot 16 s, compute 2 s, chunked writes 54 s, so the run is `COMPUTED` in 74 s
+against the 10-minute budget; after approval the 8.97 lakh `AllocationChanged` events are in the outbox 89 s later.
+The worker peaked at 463 MB (`NODE_OPTIONS=--max-old-space-size=512`, inside the 768 MB workers budget). Base result:
+8,96,778 seated (87.5% first preference, 1.9% a nearby district), every accessibility candidate seated, 3,222 listed as
+`NO_SEAT_IN_RANGE`. The resolution run then seats all 3,222 (2,181 two proximity hops away, 1,041 three) in 2.2 s of
+work; it starts once the relay has drained the base run's events (95 s from request to `COMPUTED` in this run). End
+state: all 9,00,000 candidates seated, no centre-shift over capacity. The run alone, without the stack: `ALLOC_LOAD=900000 pnpm exec vitest run --project integration
 scale` (about 71 s). On the stack, load 9 lakh candidates with
 `docker compose exec allocation node node_modules/@ph/allocation/dist/load-cli.js --candidates 900000` (local only; it refuses
 `DEPLOYED=true`) and request a run as above.

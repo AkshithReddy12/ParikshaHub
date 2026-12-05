@@ -14,7 +14,7 @@ import { closeInjected, createTestDatabase, inject, type TestDatabase } from '@p
 import { and, eq, sql } from 'drizzle-orm';
 import type { Express } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { approveRun, buildAllocation, requestRun } from './app.js';
+import { approveRun, buildAllocation, discardRun, requestRun } from './app.js';
 import { generateCandidates, insertCandidates, insertCapacity, readDemand } from './load.js';
 import { project } from './projections.js';
 import {
@@ -86,10 +86,37 @@ const workerDeps = (env: Env, extra: Partial<WorkerDeps> = {}): WorkerDeps => ({
   ...extra,
 });
 
-const newRun = (env: Env, verifyOnly = false) =>
+const newRun = (
+  env: Env,
+  verifyOnly = false,
+  extra: { resolveExceptions?: boolean; runId?: string } = {},
+) =>
   env.database.db.transaction((tx) =>
-    requestRun(tx, { outbox: out, clock }, { examId: EXAM, verifyOnly, requestedBy: 'test' }),
+    requestRun(
+      tx,
+      { outbox: out, clock },
+      { examId: EXAM, verifyOnly, requestedBy: 'test', ...extra },
+    ),
   );
+const resolutionRun = (env: Env) => newRun(env, false, { resolveExceptions: true });
+const approve = (env: Env, id: string) =>
+  env.database.db.transaction((tx) => approveRun(tx, { outbox: out, clock }, id, 'test'));
+
+/** Seat counters agree with the active seats, and no centre-shift is over capacity (invariant 2). */
+async function overCapacity(env: Env) {
+  const { rows } = await env.database.pool.query<{ centre_shift_id: string }>(`
+    SELECT s.centre_shift_id FROM seat_counter s
+      LEFT JOIN (SELECT centre_shift_id,
+                        count(*) FILTER (WHERE seat_kind = 'GENERAL') AS g,
+                        count(*) FILTER (WHERE seat_kind <> 'GENERAL') AS gf,
+                        count(*) FILTER (WHERE seat_kind = 'SCRIBE') AS sc
+                   FROM allocation WHERE active GROUP BY centre_shift_id) a USING (centre_shift_id)
+     WHERE coalesce(a.g, 0) <> s.used_general OR coalesce(a.gf, 0) <> s.used_ground_floor
+        OR coalesce(a.sc, 0) <> s.used_scribe
+        OR s.used_scribe > s.cap_scribe OR s.used_ground_floor + s.released_gf_to_general > s.cap_ground_floor
+        OR s.used_general > s.cap_general + s.released_gf_to_general`);
+  return rows;
+}
 
 const getRun = async (env: Env, id: string) =>
   (await env.database.db.select().from(allocationRun).where(eq(allocationRun.id, id)))[0]!;
@@ -329,6 +356,245 @@ describe('Scenario 2: base allocation run (needs the Postgres container)', () =>
       .then((r) => r.rows as { n: number }[]);
     expect(snapshots!.n).toBe(1);
   }, 120_000);
+
+  it('resolves every exception into the nearest free seat, the same way in both databases (FR-ALLOC-009)', async () => {
+    const base = await getRun(a, runA);
+    expect(base.exceptionCount).toBeGreaterThan(0);
+    const post = (payload: object) =>
+      inject(api, {
+        method: 'POST',
+        url: '/admin/allocation/runs',
+        headers: { ...controller, 'idempotency-key': randomUUID() },
+        payload: { examId: EXAM, ...payload },
+      });
+    expect((await post({ resolveExceptions: true, verifyOnly: true })).statusCode).toBe(422);
+    const queued = await post({ resolveExceptions: true });
+    expect(queued.statusCode).toBe(202);
+    const delta = queued.json<{ runId: string; type: string; parentRunId: string }>();
+    expect(delta).toMatchObject({ type: 'DELTA', parentRunId: runA });
+    expect(
+      (await post({ resolveExceptions: true })).json<{ error: { code: string } }>().error.code,
+    ).toBe('RUN_IN_PROGRESS');
+    await runAllocation(workerDeps(a), delta.runId);
+
+    // The same in the second database: approve its base run, then resolve.
+    const baseB = (await b.database.db.select().from(allocationRun))[0]!;
+    await approve(b, baseB.id);
+    const deltaB = await resolutionRun(b);
+    await runAllocation(workerDeps(b), deltaB.id);
+
+    const [da, db] = [await getRun(a, delta.runId), await getRun(b, deltaB.id)];
+    expect(da.status).toBe('COMPUTED');
+    expect(da.resultHash!.equals(db.resultHash!)).toBe(true);
+    expect(await digest(a)).toEqual(await digest(b));
+    expect(da.allocatedCount).toBe(base.exceptionCount);
+    expect(da.exceptionCount).toBe(0);
+    // Everyone now has exactly one active seat, every exception names the run that resolved it, nothing overfills.
+    const { rows } = await a.database.pool.query<{ unseated: string; open: string }>(`
+      SELECT (SELECT count(*) FROM alloc_candidate c WHERE NOT EXISTS
+                (SELECT 1 FROM allocation x WHERE x.candidate_id = c.candidate_id AND x.active)) AS unseated,
+             (SELECT count(*) FROM allocation_exception WHERE resolved_run_id IS NULL) AS open`);
+    expect(rows[0]).toEqual({ unseated: '0', open: '0' });
+    expect(await overCapacity(a)).toEqual([]);
+    const summary = da.summary as { byDistance: Record<string, number> };
+    expect(Object.keys(summary.byDistance).length).toBeGreaterThan(0);
+
+    // Approved, each resolved candidate gets one AllocationChanged; a verifyOnly rerun gives the same hash.
+    await approve(a, delta.runId);
+    await publishAllocations(workerDeps(a), delta.runId);
+    const resolved = await a.database.db
+      .select()
+      .from(outbox)
+      .where(
+        and(eq(outbox.eventType, 'AllocationChanged'), eq(outbox.aggregateType, 'Allocation')),
+      );
+    const fromDelta = resolved.filter(
+      (e) => (e.payload as { runId: string }).runId === delta.runId,
+    );
+    expect(fromDelta).toHaveLength(base.exceptionCount!);
+    expect(fromDelta[0]!.payload).toMatchObject({ reason: 'EXCEPTION_RESOLVED', active: true });
+    const verify = await newRun(a, true, { runId: delta.runId });
+    expect(verify).toMatchObject({ type: 'DELTA', verifyOf: delta.runId, parentRunId: runA });
+    await runAllocation(workerDeps(a), verify.id);
+    const checked = await getRun(a, verify.id);
+    expect(checked.status).toBe('COMPUTED');
+    expect(checked.resultHash!.equals(da.resultHash!)).toBe(true);
+    // Nothing left to resolve: a new resolution run seats nobody.
+    const empty = await resolutionRun(a);
+    await runAllocation(workerDeps(a), empty.id);
+    expect(await getRun(a, empty.id)).toMatchObject({ status: 'COMPUTED', total: 0 });
+  }, 120_000);
+});
+
+describe('runs that cannot finish (they fail or are discarded, and the exam can run again)', () => {
+  let env: Env;
+  let api: Express;
+  const controller = signIdentity({ userId: randomUUID(), role: 'CONTROLLER' }, SECRET);
+  const deliver = (type: string, payload: object) =>
+    env.database.db.transaction((tx) =>
+      project(
+        { type, payload, aggregate: { type: 'X', id: randomUUID(), version: 1 } } as Envelope,
+        {
+          tx,
+          attempt: 1,
+          gap: false,
+        },
+      ),
+    );
+  /** Re-publishes a centre-shift as the catalog would, with a newer version. */
+  const reconfigure = async (change: { cut?: boolean; status?: string }) => {
+    const [row] = await env.database.db
+      .select()
+      .from(seatCounter)
+      .orderBy(sql`cap_general - used_general DESC`)
+      .limit(1);
+    await deliver('CentreShiftConfigured', {
+      centreShiftId: row!.centreShiftId,
+      examId: EXAM,
+      centreCode: row!.centreCode,
+      districtCode: row!.districtCode,
+      shiftId: row!.shiftId,
+      generalSeats: row!.capGeneral - (change.cut ? 1 : 0),
+      groundFloorSeats: row!.capGroundFloor,
+      scribeSlots: row!.capScribe,
+      status: change.status ?? 'ACTIVE',
+      venue: {},
+      version: row!.configVersion + 1,
+    });
+  };
+  const nothingClaimed = async () => {
+    const { rows } = await env.database.pool.query<{ claimed: string; rows: string }>(
+      `SELECT (SELECT coalesce(sum(used_general + used_ground_floor + used_scribe + released_gf_to_general), 0)
+                 FROM seat_counter) AS claimed,
+              (SELECT count(*) FROM allocation) + (SELECT count(*) FROM allocation_exception) AS rows`,
+    );
+    return rows[0];
+  };
+  const discard = (id: string) =>
+    inject(api, {
+      method: 'POST',
+      url: `/admin/allocation/runs/${id}/discard`,
+      headers: { ...controller, 'idempotency-key': randomUUID() },
+    });
+  /** Stops in the middle of pass 2 to do `what`. */
+  const midRun = (what: () => Promise<unknown>) => {
+    let chunks = 0;
+    return workerDeps(env, {
+      onChunkCommitted: async () => {
+        if (++chunks === 3) await what();
+      },
+    });
+  };
+
+  beforeAll(async () => {
+    env = await freshEnv();
+    await seed(env);
+    api = buildAllocation({
+      db: env.database.db,
+      clock,
+      logger,
+      identitySecret: SECRET,
+      outbox: out,
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    await closeInjected(api);
+  });
+
+  it('fails a run whose centre-shift capacity is cut mid-run, rolls it back, and allows a new base run', async () => {
+    const run = await newRun(env);
+    await runAllocation(
+      midRun(() => reconfigure({ cut: true })),
+      run.id,
+    );
+    const failed = await getRun(env, run.id);
+    expect(failed.status).toBe('FAILED');
+    expect(failed.error).toMatch(/^CONFIG_CHANGED/);
+    expect(await nothingClaimed()).toEqual({ claimed: '0', rows: '0' });
+    const again = await newRun(env);
+    expect(again.status).toBe('QUEUED');
+    await runAllocation(workerDeps(env), again.id);
+    expect((await getRun(env, again.id)).status).toBe('COMPUTED');
+    expect(await discard(again.id)).toMatchObject({ statusCode: 200 });
+  }, 60_000);
+
+  it('fails a run whose centre is cancelled mid-run', async () => {
+    const run = await newRun(env);
+    await runAllocation(
+      midRun(() => reconfigure({ status: 'CANCELLED' })),
+      run.id,
+    );
+    const failed = await getRun(env, run.id);
+    expect(failed).toMatchObject({ status: 'FAILED', written: 0 });
+    expect(failed.error).toMatch(/^CONFIG_CHANGED/);
+    expect(await nothingClaimed()).toEqual({ claimed: '0', rows: '0' });
+  }, 60_000);
+
+  it('fails rather than retries when the database refuses a seat claim', async () => {
+    // Every free seat taken behind the worker's back (capacities unchanged): the next claim breaks a seat check.
+    const run = await newRun(env);
+    await runAllocation(
+      midRun(() =>
+        env.database.pool.query(
+          `UPDATE seat_counter SET used_general = cap_general + released_gf_to_general`,
+        ),
+      ),
+      run.id,
+    );
+    const failed = await getRun(env, run.id);
+    expect(failed.status).toBe('FAILED');
+    expect(failed.error).toMatch(
+      /^CAPACITY_CHECK_FAILED: seat claim refused by general_within_cap/,
+    );
+    expect(await nothingClaimed()).toEqual({ claimed: '0', rows: '0' });
+  }, 60_000);
+
+  it('lets the controller discard a running or computed run; a finalised one is refused', async () => {
+    const running = await newRun(env);
+    await runAllocation(
+      midRun(() => env.database.db.transaction((tx) => discardRun(tx, running.id, 'controller'))),
+      running.id,
+    );
+    expect(await getRun(env, running.id)).toMatchObject({ status: 'FAILED', written: 0 });
+    expect((await getRun(env, running.id)).error).toMatch(/^DISCARDED/);
+    expect(await nothingClaimed()).toEqual({ claimed: '0', rows: '0' });
+
+    const computed = await newRun(env);
+    await runAllocation(workerDeps(env), computed.id);
+    const res = await discard(computed.id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: 'FAILED' });
+    expect((await discard(computed.id)).statusCode).toBe(200);
+    expect(await nothingClaimed()).toEqual({ claimed: '0', rows: '0' });
+
+    const kept = await newRun(env);
+    await runAllocation(workerDeps(env), kept.id);
+    await approve(env, kept.id);
+    const refused = await discard(kept.id);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json<{ error: { code: string } }>().error.code).toBe('RUN_NOT_DISCARDABLE');
+  }, 90_000);
+
+  it("keeps the finalised base run's seats when a resolution run fails or is discarded", async () => {
+    const before = await digest(env);
+    const delta = await resolutionRun(env);
+    await runAllocation(workerDeps(env), delta.id);
+    expect((await getRun(env, delta.id)).allocatedCount).toBeGreaterThan(0);
+    expect(await digest(env)).not.toEqual(before);
+    expect((await discard(delta.id)).statusCode).toBe(200);
+    // Counters back to the base run's claims (including released ground-floor seats taken back), exceptions open.
+    expect(await digest(env)).toEqual(before);
+    expect(await overCapacity(env)).toEqual([]);
+    const { rows } = await env.database.pool.query<{ n: string }>(
+      'SELECT count(*) AS n FROM allocation_exception WHERE resolved_run_id IS NOT NULL',
+    );
+    expect(rows[0]!.n).toBe('0');
+    // And it can be run again.
+    const retry = await resolutionRun(env);
+    await runAllocation(workerDeps(env), retry.id);
+    expect((await getRun(env, retry.id)).status).toBe('COMPUTED');
+  }, 60_000);
 });
 
 describe('database guards (invariants 2 and 3)', () => {

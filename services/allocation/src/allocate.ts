@@ -7,6 +7,8 @@ import { gunzipSync, gzipSync } from 'node:zlib';
  */
 
 export const ALGORITHM_VERSION = 'base-1';
+/** The exception resolution run (a delta run, FR-ALLOC-009): see `resolveExceptions`. */
+export const RESOLVE_VERSION = 'resolve-1';
 
 export type SeatKind = 'GENERAL' | 'GROUND_FLOOR' | 'SCRIBE';
 export type ExceptionReason = 'NO_ACCESSIBLE_SEAT' | 'NO_SEAT_IN_RANGE';
@@ -30,9 +32,17 @@ export interface SnapshotCentreShift {
   readonly generalSeats: number;
   readonly groundFloorSeats: number;
   readonly scribeSlots: number;
+  /**
+   * Resolution snapshots only: ground-floor seats released to general capacity by the base run. While a released seat
+   * is still unused, a resolution run may take it back for an accessibility candidate.
+   */
+  readonly releasedGroundFloor?: number;
 }
 
-/** The frozen input of a run (FR-ALLOC-001). Active centre-shifts only. */
+/**
+ * The frozen input of a run (FR-ALLOC-001). Active centre-shifts only. In a base snapshot the seat numbers are the
+ * capacities; in a resolution snapshot they are the seats still free, and the candidates are the unplaced ones.
+ */
 export interface Snapshot {
   readonly examId: string;
   readonly algorithmVersion: string;
@@ -48,8 +58,13 @@ export interface Placement {
   readonly centreShiftId: string | null;
   readonly seatKind: SeatKind | null;
   readonly reason: ExceptionReason | null;
-  /** 1–3: the preference that got the seat; 4: a nearby district; 0: no seat. */
+  /**
+   * 1–3: the preference that got the seat; 4: a nearby district; 0: no seat. A resolution run counts on: 3 + its
+   * distance in proximity hops from the candidate's preferences.
+   */
   readonly rank: number;
+  /** Resolution runs: the ground-floor seat was one the base run had released to general capacity. */
+  readonly fromReleased?: boolean;
 }
 
 export interface RunSummary {
@@ -62,6 +77,10 @@ export interface RunSummary {
   readonly seats: { general: number; groundFloor: number; scribe: number };
   /** Ground-floor seats unused after pass 1 and given to general candidates (D-03). */
   readonly releasedGroundFloor: number;
+  /** Resolution runs: seats by distance in proximity hops ("1", "2", …) beyond the preferences. */
+  readonly byDistance?: Record<string, number>;
+  /** Resolution runs: released ground-floor seats taken back for accessibility candidates. */
+  readonly reclaimedGroundFloor?: number;
 }
 
 export interface AllocationResult {
@@ -243,11 +262,197 @@ export function allocate(snapshot: Snapshot): AllocationResult {
   };
 }
 
-export function hashPlacements(placements: readonly Placement[]): Buffer {
-  const hash = createHash('sha256').update(`${ALGORITHM_VERSION}\n`);
+/** The run's algorithm for its snapshot: the base run or the exception resolution run. */
+export function compute(snapshot: Snapshot): AllocationResult {
+  return snapshot.algorithmVersion === RESOLVE_VERSION
+    ? resolveExceptions(snapshot)
+    : allocate(snapshot);
+}
+
+/**
+ * The exception resolution run (FR-ALLOC-009), a delta run over the seats left free by the finalised runs. The
+ * unplaced candidates, in base sort order and accessibility candidates first, each take the first free seat of the
+ * kind they need in the nearest district: their preferences, then districts one proximity hop away, then two, and so
+ * on (breadth-first over the proximity policy, in policy order), then any district the policy does not reach, in
+ * code order. Within a district, centre-code then shift order, as in the base run. Pure and deterministic like
+ * `allocate`; a candidate stays unplaced only when no district has a free seat of the kind they need.
+ */
+export function resolveExceptions(snapshot: Snapshot): AllocationResult {
+  if (snapshot.algorithmVersion !== RESOLVE_VERSION) {
+    throw new Error(
+      `snapshot is for algorithm ${snapshot.algorithmVersion}, not ${RESOLVE_VERSION}`,
+    );
+  }
+  const shifts = [...snapshot.centreShifts].sort(compareCentreShifts);
+  const districtIndex = new Map<string, number>();
+  const byDistrict: number[][] = [];
+  for (let i = 0; i < shifts.length; i++) {
+    const code = shifts[i]!.districtCode;
+    let d = districtIndex.get(code);
+    if (d === undefined) {
+      d = byDistrict.length;
+      districtIndex.set(code, d);
+      byDistrict.push([]);
+    }
+    byDistrict[d]!.push(i);
+  }
+  const allDistricts = [...districtIndex.keys()].sort();
+  const generalFree = Int32Array.from(shifts, (s) => s.generalSeats);
+  const gfFree = Int32Array.from(shifts, (s) => s.groundFloorSeats);
+  const scribeFree = Int32Array.from(shifts, (s) => s.scribeSlots);
+  const releasedLeft = Int32Array.from(shifts, (s) => s.releasedGroundFloor ?? 0);
+  // A ground-floor seat: an unreleased one, or a released one that general candidates have not used yet.
+  const gfAvailable = (s: number) =>
+    gfFree[s]! > 0 || Math.min(releasedLeft[s]!, generalFree[s]!) > 0;
+  const gfNext = new Int32Array(byDistrict.length);
+  const scribeNext = new Int32Array(byDistrict.length);
+  const generalNext = new Int32Array(byDistrict.length);
+
+  const searchCache = new Map<string, { d: number; rank: number }[]>();
+  const searchOrder = (prefs: readonly string[]) => {
+    const key = prefs.join('\u0000');
+    let order = searchCache.get(key);
+    if (order) return order;
+    order = [];
+    const seen = new Set<string>();
+    let level: string[] = [];
+    for (const p of prefs) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      level.push(p);
+    }
+    let distance = 0;
+    while (level.length) {
+      level.forEach((code, i) => {
+        const d = districtIndex.get(code);
+        if (d !== undefined) order.push({ d, rank: distance === 0 ? i + 1 : 3 + distance });
+      });
+      const next: string[] = [];
+      for (const code of level) {
+        for (const near of snapshot.proximity[code] ?? []) {
+          if (seen.has(near)) continue;
+          seen.add(near);
+          next.push(near);
+        }
+      }
+      level = next;
+      distance++;
+    }
+    for (const code of allDistricts) {
+      if (!seen.has(code)) order.push({ d: districtIndex.get(code)!, rank: 3 + distance });
+    }
+    searchCache.set(key, order);
+    return order;
+  };
+
+  const sorted = [...snapshot.candidates].sort(compareCandidates);
+  const accessible = sorted.filter((c) => c.groundFloor || c.scribe);
+  const general = sorted.filter((c) => !(c.groundFloor || c.scribe));
+  const placements: Placement[] = [];
+  let reclaimed = 0;
+  const takeGroundFloor = (s: number): boolean => {
+    if (gfFree[s]! > 0) {
+      gfFree[s] = gfFree[s]! - 1;
+      return false;
+    }
+    releasedLeft[s] = releasedLeft[s]! - 1;
+    generalFree[s] = generalFree[s]! - 1;
+    reclaimed++;
+    return true;
+  };
+
+  for (const c of accessible) {
+    let placed: Placement | undefined;
+    for (const { d, rank } of searchOrder(c.prefs)) {
+      const list = byDistrict[d]!;
+      const next = c.scribe ? scribeNext : gfNext;
+      let p = next[d]!;
+      while (
+        p < list.length &&
+        !(gfAvailable(list[p]!) && (!c.scribe || scribeFree[list[p]!]! > 0))
+      )
+        p++;
+      next[d] = p;
+      if (p === list.length) continue;
+      const s = list[p]!;
+      if (c.scribe) scribeFree[s] = scribeFree[s]! - 1;
+      const fromReleased = takeGroundFloor(s);
+      placed = {
+        candidateId: c.candidateId,
+        centreShiftId: shifts[s]!.id,
+        seatKind: c.scribe ? 'SCRIBE' : 'GROUND_FLOOR',
+        reason: null,
+        rank,
+        ...(fromReleased ? { fromReleased } : {}),
+      };
+      break;
+    }
+    placements.push(
+      placed ?? {
+        candidateId: c.candidateId,
+        centreShiftId: null,
+        seatKind: null,
+        reason: 'NO_ACCESSIBLE_SEAT',
+        rank: 0,
+      },
+    );
+  }
+  const pass1Count = placements.length;
+
+  for (const c of general) {
+    let placed: Placement | undefined;
+    for (const { d, rank } of searchOrder(c.prefs)) {
+      const list = byDistrict[d]!;
+      let p = generalNext[d]!;
+      while (p < list.length && generalFree[list[p]!]! === 0) p++;
+      generalNext[d] = p;
+      if (p === list.length) continue;
+      const s = list[p]!;
+      generalFree[s] = generalFree[s]! - 1;
+      placed = {
+        candidateId: c.candidateId,
+        centreShiftId: shifts[s]!.id,
+        seatKind: 'GENERAL',
+        reason: null,
+        rank,
+      };
+      break;
+    }
+    placements.push(
+      placed ?? {
+        candidateId: c.candidateId,
+        centreShiftId: null,
+        seatKind: null,
+        reason: 'NO_SEAT_IN_RANGE',
+        rank: 0,
+      },
+    );
+  }
+
+  const byDistance: Record<string, number> = {};
+  for (const p of placements) {
+    if (p.rank >= 4) byDistance[p.rank - 3] = (byDistance[p.rank - 3] ?? 0) + 1;
+  }
+  return {
+    placements,
+    pass1Count,
+    resultHash: hashPlacements(placements, RESOLVE_VERSION),
+    summary: {
+      ...summarise(snapshot, placements, accessible.length, 0),
+      byDistance,
+      reclaimedGroundFloor: reclaimed,
+    },
+  };
+}
+
+export function hashPlacements(
+  placements: readonly Placement[],
+  algorithmVersion = ALGORITHM_VERSION,
+): Buffer {
+  const hash = createHash('sha256').update(`${algorithmVersion}\n`);
   let batch = '';
   for (const p of placements) {
-    batch += `${p.candidateId},${p.centreShiftId ?? ''},${p.seatKind ?? p.reason}\n`;
+    batch += `${p.candidateId},${p.centreShiftId ?? ''},${p.seatKind ?? p.reason}${p.fromReleased ? ',R' : ''}\n`;
     if (batch.length > 1 << 16) {
       hash.update(batch);
       batch = '';
@@ -323,6 +528,7 @@ export function encodeSnapshot(snapshot: Snapshot): { gzipped: Buffer; hash: Buf
         s.generalSeats,
         s.groundFloorSeats,
         s.scribeSlots,
+        ...(s.releasedGroundFloor === undefined ? [] : [s.releasedGroundFloor]),
       ]),
   });
   // Hashed and compressed a megabyte at a time (concatenated gzip members), so the 9 lakh snapshot never sits in
@@ -348,7 +554,7 @@ export function encodeSnapshot(snapshot: Snapshot): { gzipped: Buffer; hash: Buf
   return { gzipped: Buffer.concat(gzipped), hash: hash.digest() };
 }
 
-type HeaderShift = [string, string, string, string, number, number, number];
+type HeaderShift = [string, string, string, string, number, number, number, number?];
 type CandidateLine = [string, string, number, string[], number, number];
 
 /** Reads a snapshot written by `encodeSnapshot`; refuses bytes whose sha256 is not `expectedHash`. */
@@ -395,7 +601,7 @@ export function decodeSnapshot(gzipped: Buffer, expectedHash: Buffer): Snapshot 
     proximityVersion: header.proximityVersion,
     proximity: header.proximity,
     centreShifts: header.centreShifts.map(
-      ([id, districtCode, centreCode, shiftId, generalSeats, groundFloorSeats, scribeSlots]) => ({
+      ([
         id,
         districtCode,
         centreCode,
@@ -403,6 +609,16 @@ export function decodeSnapshot(gzipped: Buffer, expectedHash: Buffer): Snapshot 
         generalSeats,
         groundFloorSeats,
         scribeSlots,
+        releasedGroundFloor,
+      ]) => ({
+        id,
+        districtCode,
+        centreCode,
+        shiftId,
+        generalSeats,
+        groundFloorSeats,
+        scribeSlots,
+        ...(releasedGroundFloor === undefined ? {} : { releasedGroundFloor }),
       }),
     ),
     candidates,

@@ -122,6 +122,11 @@ export const allocationSnapshot = pgTable('allocation_snapshot', {
   /** sha256 of the canonical snapshot bytes (before compression). */
   snapshotHash: bytea('snapshot_hash').notNull(),
   objectKey: text('object_key').notNull(),
+  /**
+   * sha256 of every centre-shift's status and capacities for the exam when the snapshot was frozen. The worker checks
+   * it before each chunk: a capacity change or cancellation mid-run fails the run instead of writing a stale result.
+   */
+  configFingerprint: text('config_fingerprint').notNull(),
 });
 
 export const runType = pgEnum('run_type', ['BASE', 'DELTA']);
@@ -196,6 +201,8 @@ export const allocation = pgTable(
     /** 1, 2, … per candidate. */
     allocationVersion: integer('allocation_version').notNull(),
     active: boolean('active').notNull(),
+    /** A resolution run took back a ground-floor seat the base run had released (undone if the run is discarded). */
+    fromReleased: boolean('from_released').notNull().default(false),
   },
   (t) => [
     unique('allocation_candidate_version').on(t.candidateId, t.examId, t.allocationVersion),

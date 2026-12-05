@@ -168,7 +168,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | Event | v | Payload | Consumers |
 |---|---|---|---|
 | `AllocationRunCompleted` | 1.0 | `runId, examId, runNo, type, snapshotHash, algorithmVersion, resultHash, allocatedCount, exceptionCount` | (history, admin) |
-| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, scanning, evaluation, notification |
+| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, scanning, evaluation, notification |
 | `AllocationExceptionRaised` | 1.0 | `candidateId, examId, runId, reason` (`NO_ACCESSIBLE_SEAT` / `NO_SEAT_IN_RANGE`), written with the run's chunk | (admin) |
 
 ### admitcard
