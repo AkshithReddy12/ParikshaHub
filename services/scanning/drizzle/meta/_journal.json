@@ -8,6 +8,13 @@
       "when": 1796487464026,
       "tag": "0000_scanning",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796488693288,
+      "tag": "0001_rescans",
+      "breakpoints": true
     }
   ]
 }

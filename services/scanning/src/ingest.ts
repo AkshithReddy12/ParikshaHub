@@ -7,7 +7,7 @@ import {
   type Outbox,
   type Tx,
 } from '@ph/platform/events';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import { CorruptImageError, readSheet } from './omr.js';
@@ -21,11 +21,14 @@ export const INGEST_QUEUE = 'scan.ingest';
 /** Its retry ladder: 5 s, 30 s, 5 min, then `scan.ingest.dlq`. */
 export const INGEST_RETRY_MS = [5_000, 30_000, 300_000];
 
-/** One IngestSheet per logical sheet, sent once when the sheet is first received (FR-SCAN-004). */
-export const ingestJob = (sheetId: string): NewEvent<{ sheetId: string }> => ({
+/**
+ * One IngestSheet per scan of a logical sheet: sent once when the sheet is first received (FR-SCAN-004), and once more
+ * only when a rescan replaces a quarantined scan (`scanNo` 2, 3…).
+ */
+export const ingestJob = (sheetId: string, scanNo = 1): NewEvent<{ sheetId: string }> => ({
   type: 'IngestSheet',
   schemaVersion: '1.0',
-  aggregate: { type: 'AnswerSheet', id: sheetId, version: 1 },
+  aggregate: { type: 'AnswerSheet', id: sheetId, version: scanNo },
   payload: { sheetId },
 });
 
@@ -72,11 +75,20 @@ export async function ingestSheet(deps: IngestDeps, sheetId: string, tx: Tx): Pr
   // Written before the row was committed, so a missing object is a storage fault: retry (then DLQ and an alert).
   if (!bytes) throw new Error(`sheet image ${sheet.objectKey} not found`);
   const now = deps.clock.now();
+  // Entries that delivered this sheet follow it; once a rescan is accepted, the entry of the batch whose scan was
+  // quarantined is accepted too.
   const entries = (status: 'ACCEPTED' | 'QUARANTINED') =>
     tx
       .update(manifestEntry)
       .set({ status })
-      .where(and(eq(manifestEntry.sheetId, sheetId), eq(manifestEntry.status, 'RECEIVED')));
+      .where(
+        and(
+          eq(manifestEntry.sheetId, sheetId),
+          status === 'ACCEPTED'
+            ? inArray(manifestEntry.status, ['RECEIVED', 'QUARANTINED'])
+            : eq(manifestEntry.status, 'RECEIVED'),
+        ),
+      );
 
   let reading: ReturnType<typeof readSheet> | undefined;
   let corrupt: string | undefined;
@@ -102,7 +114,7 @@ export async function ingestSheet(deps: IngestDeps, sheetId: string, tx: Tx): Pr
     await deps.outbox.add(tx, {
       type: 'SheetQuarantined',
       schemaVersion: '1.0',
-      aggregate: { type: 'AnswerSheet', id: sheetId, version: 2 },
+      aggregate: { type: 'AnswerSheet', id: sheetId, version: sheet.scanNo },
       payload: {
         hubId: sheet.hubId,
         batchId: sheet.batchId,
@@ -135,7 +147,7 @@ export async function ingestSheet(deps: IngestDeps, sheetId: string, tx: Tx): Pr
   await deps.outbox.add(tx, {
     type: 'SheetAccepted',
     schemaVersion: '1.0',
-    aggregate: { type: 'AnswerSheet', id: sheetId, version: 2 },
+    aggregate: { type: 'AnswerSheet', id: sheetId, version: sheet.scanNo },
     payload: {
       sheetId,
       examId: sheet.examId,

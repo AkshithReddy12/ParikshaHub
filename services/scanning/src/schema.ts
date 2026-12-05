@@ -94,6 +94,8 @@ export const answerSheet = pgTable(
     hubId: text('hub_id').notNull(),
     batchId: text('batch_id').notNull(),
     state: sheetState('state').notNull(),
+    /** 1 for the first scan; +1 each time a rescan replaces a QUARANTINED one (older scans in sheet_scan_history). */
+    scanNo: integer('scan_no').notNull().default(1),
     uploadedAt: tz('uploaded_at').notNull(),
     ingestedAt: tz('ingested_at'),
     /** False when the scanner's recognition data is missing or does not match the sheet (manual review, L3). */
@@ -103,6 +105,26 @@ export const answerSheet = pgTable(
   },
   // Invariant 4: no duplicate logical sheet (FR-SCAN-003).
   (t) => [unique('one_logical_sheet').on(t.examId, t.shiftId, t.rollNo, t.sheetSerial)],
+);
+
+/** Scans a rescan replaced (FR-SCAN-007): only a QUARANTINED scan is ever replaced, and it is kept here. */
+export const sheetScanHistory = pgTable(
+  'sheet_scan_history',
+  {
+    sheetId: uuid('sheet_id')
+      .notNull()
+      .references(() => answerSheet.id),
+    scanNo: integer('scan_no').notNull(),
+    sha256: bytea('sha256').notNull(),
+    objectKey: text('object_key').notNull(),
+    hubId: text('hub_id').notNull(),
+    batchId: text('batch_id').notNull(),
+    state: sheetState('state').notNull(),
+    reason: text('reason'),
+    uploadedAt: tz('uploaded_at').notNull(),
+    replacedAt: tz('replaced_at').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.sheetId, t.scanNo] })],
 );
 
 /** Same sheet key, different checksum: kept for review, never overwrites the sheet (FR-SCAN-003). */
@@ -138,4 +160,11 @@ export const sheetResponse = pgTable(
   ],
 );
 
-export const tables = { uploadSession, manifestEntry, answerSheet, sheetConflict, sheetResponse };
+export const tables = {
+  uploadSession,
+  manifestEntry,
+  answerSheet,
+  sheetScanHistory,
+  sheetConflict,
+  sheetResponse,
+};

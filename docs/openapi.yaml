@@ -426,14 +426,14 @@ paths:
         required: true
         content: { image/png: { schema: { type: string, format: binary } } }
       responses:
-        '201': { description: 'New sheet; queued for ingest. Body {sheetKey, status RECEIVED, sheetId}' }
+        '201': { description: 'New sheet, or a rescan replacing a quarantined one; queued for ingest. Body {sheetKey, status RECEIVED, sheetId}' }
         '200': { description: 'Already have this exact sheet (no-op): status RECEIVED, ACCEPTED, QUARANTINED or DUPLICATE (in from another batch)' }
-        '409': { description: 'Same sheet key, different checksum (status CONFLICT); kept for review, never overwrites' }
+        '409': { description: 'Same sheet key, different checksum while the sheet is RECEIVED or ACCEPTED (status CONFLICT); kept for review, never overwrites' }
         '422': { description: 'CHECKSUM_MISMATCH (the bytes do not match X-Content-SHA256 or the manifest) or NOT_IN_MANIFEST; nothing recorded, send again' }
   /hub/sessions/{sessionId}/commit:
     post:
       tags: [Scanning hub]
-      summary: Commit a batch once no manifest entry is still waiting for its sheet
+      summary: Commit a batch once no manifest entry is still waiting for its sheet (see `complete` for whether every sheet was accepted)
       security: [{ session: [] }]
       parameters: [{ name: sessionId, in: path, required: true, schema: { type: string } }]
       responses:
@@ -1477,8 +1477,19 @@ components:
           type: object
           description: Manifest entries by status (EXPECTED, RECEIVED, ACCEPTED, QUARANTINED, DUPLICATE, CONFLICT)
           additionalProperties: { type: integer }
-        acceptedCount: { type: integer, description: ACCEPTED plus DUPLICATE }
-        quarantinedCount: { type: integer }
+        acceptedCount: { type: integer, description: Entries whose sheet is ACCEPTED (a duplicate counts by the sheet it met) }
+        pendingCount: { type: integer, description: Entries whose sheet is not ingested yet }
+        quarantinedCount: { type: integer, description: Entries whose sheet is QUARANTINED (send a rescan) }
+        conflictCount: { type: integer, description: Entries that brought another image of a sheet already in (review) }
+        complete: { type: boolean, description: 'True only when every entry''s sheet is ACCEPTED; COMMITTED alone means nothing is missing' }
+        problems:
+          type: array
+          items:
+            type: object
+            properties:
+              sheetKey: { type: string }
+              problem: { type: string, enum: [QUARANTINED, CONFLICT] }
+              reason: { type: string }
         missing: { type: array, items: { type: string }, description: Sheet keys still to upload }
     AllocationRun:
       type: object

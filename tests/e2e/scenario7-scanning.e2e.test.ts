@@ -47,6 +47,12 @@ describe('Scenario 7: resumable answer-sheet upload', () => {
       await new Promise((r) => setTimeout(r, 300));
     }
     expect(session.counts).toEqual({ ACCEPTED: SHEETS });
+    expect(session).toMatchObject({ complete: true, problems: [] });
+    // The copy follows the sheets it duplicated.
+    expect((await hub.session(copy.session.sessionId)).body).toMatchObject({
+      complete: true,
+      acceptedCount: SHEETS,
+    });
 
     // Hubs only: another role is refused at the gateway.
     const candidate = await fetch(`${BASE}/api/v1/hub/sessions/${session.sessionId}`);

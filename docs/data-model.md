@@ -700,7 +700,8 @@ CREATE TABLE upload_session (
 
 -- EXPECTED until the sheet arrives; then RECEIVED (new sheet, ingest job queued), DUPLICATE (same sheet and checksum
 -- already in, from another batch) or CONFLICT (same sheet, another checksum). The ingest worker moves RECEIVED to
--- ACCEPTED or QUARANTINED.
+-- ACCEPTED or QUARANTINED, and a QUARANTINED entry to ACCEPTED once a rescan of its sheet is accepted. A batch is
+-- complete only when every entry's sheet is ACCEPTED (derived through sheet_id, so a DUPLICATE follows its sheet).
 CREATE TYPE entry_status AS ENUM ('EXPECTED','RECEIVED','ACCEPTED','QUARANTINED','DUPLICATE','CONFLICT');
 CREATE TABLE manifest_entry (
   session_id     uuid NOT NULL REFERENCES upload_session(id),
@@ -724,13 +725,29 @@ CREATE TABLE answer_sheet (
   sha256         bytea NOT NULL,
   object_key     text NOT NULL,                               -- sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png
   hub_id         text NOT NULL,
-  batch_id       text NOT NULL,                               -- the batch that first delivered it
+  batch_id       text NOT NULL,                               -- the batch that delivered the current scan
   state          sheet_state NOT NULL,
+  scan_no        int  NOT NULL DEFAULT 1,                     -- 2, 3… after a rescan replaced a quarantined scan
   uploaded_at    timestamptz NOT NULL,
   ingested_at    timestamptz,
   readable       boolean,                                     -- false: kept, but the machine could not read it
   reason         text,                                        -- NO_OMR_DATA / ROLL_MISMATCH, or why QUARANTINED
   CONSTRAINT one_logical_sheet UNIQUE (exam_id, shift_id, roll_no, sheet_serial)  -- INV 4: no duplicate sheet
+);
+-- A rescan replaces a QUARANTINED sheet only (nothing was read from it); the replaced scan is kept here. A sheet that
+-- is RECEIVED or ACCEPTED is never replaced: another image for it is a sheet_conflict.
+CREATE TABLE sheet_scan_history (
+  sheet_id       uuid NOT NULL REFERENCES answer_sheet(id),
+  scan_no        int  NOT NULL,
+  sha256         bytea NOT NULL,
+  object_key     text NOT NULL,                               -- the old image stays in the store
+  hub_id         text NOT NULL,
+  batch_id       text NOT NULL,
+  state          sheet_state NOT NULL,                        -- QUARANTINED
+  reason         text,
+  uploaded_at    timestamptz NOT NULL,
+  replaced_at    timestamptz NOT NULL,
+  PRIMARY KEY (sheet_id, scan_no)
 );
 CREATE TABLE sheet_conflict (                                 -- same key, different checksum: never overwrite
   sheet_id         uuid NOT NULL REFERENCES answer_sheet(id),

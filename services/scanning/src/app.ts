@@ -14,7 +14,13 @@ import express, { type Express, type Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import { INGEST_QUEUE, ingestJob, type ScanningDatabase } from './ingest.js';
-import { answerSheet, manifestEntry, sheetConflict, uploadSession } from './schema.js';
+import {
+  answerSheet,
+  manifestEntry,
+  sheetConflict,
+  sheetScanHistory,
+  uploadSession,
+} from './schema.js';
 import { sheetObjectKey, type SheetStore } from './storage.js';
 
 export interface ScanningDeps {
@@ -88,6 +94,47 @@ type EntryStatus = (typeof manifestEntry.$inferSelect)['status'];
 /** HTTP status for a sheet that was already handled (a resend): only a conflict stays a conflict. */
 const resendStatus = (status: EntryStatus) => (status === 'CONFLICT' ? 409 : 200);
 
+type Db =
+  ScanningDatabase['db'] | Parameters<Parameters<ScanningDatabase['db']['transaction']>[0]>[0];
+
+/**
+ * How far a batch really is, by the logical sheets its entries delivered (FR-SCAN-008). A batch is complete only when
+ * every entry's sheet is ACCEPTED: an entry still EXPECTED, a sheet not yet ingested (pending), a quarantined sheet,
+ * or a conflicting image waiting for review keeps it incomplete. A duplicate entry follows the sheet it duplicated,
+ * and a quarantined sheet replaced by a later rescan counts once that rescan is accepted.
+ */
+async function batchProgress(db: Db, sessionId: string) {
+  const rows = await db
+    .select({
+      sheetKey: manifestEntry.sheetKey,
+      status: manifestEntry.status,
+      state: answerSheet.state,
+      reason: answerSheet.reason,
+    })
+    .from(manifestEntry)
+    .leftJoin(answerSheet, eq(answerSheet.id, manifestEntry.sheetId))
+    .where(eq(manifestEntry.sessionId, sessionId));
+  const counts = { acceptedCount: 0, pendingCount: 0, quarantinedCount: 0, conflictCount: 0 };
+  const problems: { sheetKey: string; problem: 'QUARANTINED' | 'CONFLICT'; reason?: string }[] = [];
+  for (const r of rows) {
+    if (r.status === 'EXPECTED') continue;
+    if (r.status === 'CONFLICT') {
+      counts.conflictCount++;
+      problems.push({ sheetKey: r.sheetKey, problem: 'CONFLICT' });
+    } else if (r.state === 'ACCEPTED') counts.acceptedCount++;
+    else if (r.state === 'QUARANTINED') {
+      counts.quarantinedCount++;
+      problems.push({
+        sheetKey: r.sheetKey,
+        problem: 'QUARANTINED',
+        ...(r.reason ? { reason: r.reason } : {}),
+      });
+    } else counts.pendingCount++;
+  }
+  problems.sort((a, b) => a.sheetKey.localeCompare(b.sheetKey));
+  return { counts, complete: counts.acceptedCount === rows.length, problems };
+}
+
 /** The scanning hub API (openapi.yaml, Scanning hub): sessions with manifests, resumable sheet uploads, commit. */
 export function buildScanning(deps: ScanningDeps): Express {
   const { db, clock } = deps;
@@ -124,6 +171,7 @@ export function buildScanning(deps: ScanningDeps): Express {
       .where(and(eq(manifestEntry.sessionId, sessionId), eq(manifestEntry.status, 'EXPECTED')))
       .orderBy(asc(manifestEntry.sheetKey));
     const byStatus = Object.fromEntries(counts.map((c) => [c.status, c.n]));
+    const progress = await batchProgress(db, sessionId);
     return {
       sessionId,
       hubId: session!.hubId,
@@ -132,10 +180,11 @@ export function buildScanning(deps: ScanningDeps): Express {
       shiftId: session!.shiftId,
       status: session!.status,
       manifestCount: session!.manifestCount,
-      acceptedCount: (byStatus.ACCEPTED ?? 0) + (byStatus.DUPLICATE ?? 0),
-      quarantinedCount: byStatus.QUARANTINED ?? 0,
+      ...progress.counts,
+      complete: progress.complete,
       counts: byStatus,
       missing: missing.map((m) => m.sheetKey),
+      problems: progress.problems,
     };
   };
 
@@ -312,10 +361,48 @@ export function buildScanning(deps: ScanningDeps): Express {
                     eq(answerSheet.rollNo, rollNo),
                     eq(answerSheet.sheetSerial, serial),
                   ),
-                );
+                )
+                .for('update');
               sheetId = existing!.id;
               if (existing!.sha256.equals(sha)) {
                 status = 'DUPLICATE';
+              } else if (existing!.state === 'QUARANTINED') {
+                // A rescan of a sheet whose image was corrupt replaces it: the old scan goes to the history, the
+                // sheet is ingested again (one more job, for this scan). Nothing was read from the old scan.
+                status = 'RECEIVED';
+                await tx.insert(sheetScanHistory).values({
+                  sheetId,
+                  scanNo: existing!.scanNo,
+                  sha256: existing!.sha256,
+                  objectKey: existing!.objectKey,
+                  hubId: existing!.hubId,
+                  batchId: existing!.batchId,
+                  state: existing!.state,
+                  reason: existing!.reason,
+                  uploadedAt: existing!.uploadedAt,
+                  replacedAt: now,
+                });
+                const scanNo = existing!.scanNo + 1;
+                await tx
+                  .update(answerSheet)
+                  .set({
+                    sha256: sha,
+                    objectKey,
+                    hubId: session.hubId,
+                    batchId: session.batchId,
+                    state: 'RECEIVED',
+                    scanNo,
+                    uploadedAt: now,
+                    ingestedAt: null,
+                    readable: null,
+                    reason: null,
+                  })
+                  .where(eq(answerSheet.id, sheetId));
+                await deps.outbox.addJob(
+                  tx,
+                  deps.ingestQueue ?? INGEST_QUEUE,
+                  ingestJob(sheetId, scanNo),
+                );
               } else {
                 // Same sheet, another scan: kept for review, never overwrites the first (FR-SCAN-003).
                 status = 'CONFLICT';
@@ -388,12 +475,7 @@ export function buildScanning(deps: ScanningDeps): Express {
               .update(uploadSession)
               .set({ status: 'COMMITTED', committedAt: clock.now() })
               .where(eq(uploadSession.id, session.id));
-            const counts = await tx
-              .select({ status: manifestEntry.status, n: sql<number>`count(*)::int` })
-              .from(manifestEntry)
-              .where(eq(manifestEntry.sessionId, session.id))
-              .groupBy(manifestEntry.status);
-            const by = Object.fromEntries(counts.map((c) => [c.status, c.n]));
+            const progress = await batchProgress(tx, session.id);
             await deps.outbox.add(tx, {
               type: 'BatchCommitted',
               schemaVersion: '1.0',
@@ -403,10 +485,9 @@ export function buildScanning(deps: ScanningDeps): Express {
                 batchId: session.batchId,
                 sessionId: session.id,
                 manifestCount: session.manifestCount,
-                // New sheets plus sheets that already came in another batch; the ingest worker may still quarantine.
-                acceptedCount: (by.RECEIVED ?? 0) + (by.ACCEPTED ?? 0) + (by.DUPLICATE ?? 0),
-                quarantinedCount: by.QUARANTINED ?? 0,
-                conflictCount: by.CONFLICT ?? 0,
+                // At commit: provisional, the ingest worker may still accept or quarantine the pending sheets.
+                ...progress.counts,
+                complete: progress.complete,
               },
             });
           }

@@ -188,7 +188,7 @@ photo, date of birth or ID number.
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|
-| `BatchCommitted` | 1.0 | `hubId, batchId, sessionId, manifestCount, acceptedCount, quarantinedCount, conflictCount` (counts at commit; ingestion may still quarantine) | (admin) |
+| `BatchCommitted` | 1.0 | `hubId, batchId, sessionId, manifestCount, acceptedCount, pendingCount, quarantinedCount, conflictCount, complete` (by the state of each entry's sheet at commit: provisional while `pendingCount` > 0; the session view is the live answer) | (admin) |
 | `SheetAccepted` | 1.0 | `sheetId, examId, shiftId, rollNo, sheetSerial, sha256, objectKey, responses[150], readable: boolean, unreadableReason?` | evaluation |
 | `SheetQuarantined` | 1.0 | `hubId, batchId, sheetKey, reason, objectKey` | (alerts) |
 | `SheetFlagged` | 1.0 | `examId, shiftId, rollNo?, sheetId? (absent for MISSING_SHEET_SUSPECTED), flag (ABSENT_WITH_SHEET / CHECKSUM_CONFLICT / MISSING_SHEET_SUSPECTED), detail` | evaluation |
@@ -236,7 +236,7 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 | `RunAllocation` | `allocation.runs` | `runId` | run status machine (computed, finalised and failed runs no-op); chunks commit with `written`, so a redelivery resumes; result hash must match on resume |
 | `PublishAllocations` | `allocation.runs` | `runId` | queued on approval; batches commit with the run's `publish_cursor`, then `published_at` |
 | `GenerateCard` | `cards.priority` / `cards.bulk` | `candidateId, cardVersion` | Aggregate `CardJob`/`{candidateId}:v{cardVersion}`, version = send number (1 at release, +1 per gap-checker resend). The worker claims the card (`QUEUED`/`GENERATING` → `GENERATING`; a `READY`, `FAILED` or superseded card → ack and skip), writes the PDF to the deterministic key `cards/{candidateId}/v{n}.pdf`, then sets `READY`, marks the job `DONE` and adds `AdmitCardReady` in one transaction, then acks |
-| `IngestSheet` | `scan.ingest` | `sheetId` | Sent once, in the transaction that creates the logical sheet (unique key), so a resent sheet or batch queues nothing. The worker locks the sheet and acts only while it is `RECEIVED`: responses, `ACCEPTED` and `SheetAccepted` commit together, then the ack; a redelivery finds it `ACCEPTED` and does nothing |
+| `IngestSheet` | `scan.ingest` | `sheetId` | Sent once per scan (aggregate version = `scan_no`): in the transaction that creates the logical sheet (unique key), so a resent sheet or batch queues nothing, and once more only when a rescan replaces a quarantined scan. `SheetAccepted` / `SheetQuarantined` carry the same version, so each scan has at most one outcome. The worker locks the sheet and acts only while it is `RECEIVED`: responses, `ACCEPTED` and `SheetAccepted` commit together, then the ack; a redelivery finds it `ACCEPTED` and does nothing |
 | `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | chunk status; unique mark per (sheet, key version) |
 | `SendNotification` | `notify.whatsapp` / `notify.sms` | `channelDeliveryId` | unique row; `SENDING` before call; vendor idempotency key = row id |
 | `DeliverRevision` | `department.delivery` | `deliveryId` | delivery id header; department dedups |

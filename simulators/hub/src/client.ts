@@ -9,6 +9,14 @@ export interface UploadSession {
   readonly manifestCount: number;
   readonly counts: Record<string, number>;
   readonly missing: readonly string[];
+  /** Every entry's sheet is ACCEPTED; COMMITTED alone only means nothing is missing. */
+  readonly complete: boolean;
+  /** Sheets that keep the batch from complete: QUARANTINED (send a rescan) or CONFLICT (review). */
+  readonly problems: readonly {
+    sheetKey: string;
+    problem: 'QUARANTINED' | 'CONFLICT';
+    reason?: string;
+  }[];
 }
 
 /** Thrown when the simulated connection drops (`cutAfter`): the sheets sent so far stay sent. */

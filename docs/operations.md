@@ -240,13 +240,17 @@ Priority reissues (Scenario 5) and the queue position (Scenario 6) come later; `
 2. It uploads sheets: `PUT /api/v1/hub/sessions/{id}/sheets/{sheetKey}` with the PNG and `X-Content-SHA256`. After a
    broken link it asks `GET /api/v1/hub/sessions/{id}` for `missing` and sends only those.
 3. `POST /api/v1/hub/sessions/{id}/commit` once nothing is missing (409 lists what still is).
-4. `ingest-worker` reads each new sheet once, stores its 150 responses and emits `SheetAccepted`. The session's
-   `counts` show `ACCEPTED`, `QUARANTINED`, `DUPLICATE` and `CONFLICT`.
+4. `ingest-worker` reads each new sheet once, stores its 150 responses and emits `SheetAccepted`. `COMMITTED` only
+   means nothing is missing: the session's `complete` is true once every entry's sheet is `ACCEPTED`, and `problems`
+   lists the sheets that keep it from that (`QUARANTINED`: send a rescan; `CONFLICT`: review). The counts in
+   `BatchCommitted` are a snapshot at commit; the session view is the live answer.
 
 What is safe to repeat: a resend of a sheet, of a whole batch, or a batch under a new id creates no new sheet and no
 new ingest job (the unique key `(exam, shift, roll, serial)` decides). A different image for a sheet already in is
 kept as a `sheet_conflict` with a `SheetFlagged` event, never written over the first. A corrupt image is quarantined
-with a `SheetQuarantined` event naming the hub and batch; the rest of the batch carries on. A sheet whose
+with a `SheetQuarantined` event naming the hub and batch; the rest of the batch carries on. A rescan of a quarantined
+sheet (in any batch) replaces it: the old scan moves to `sheet_scan_history`, the sheet is ingested once more, and
+the earlier batch becomes complete when the rescan is accepted. A sheet whose
 recognition data is missing is accepted but marked `readable = false` (manual review comes later). A killed
 `ingest-worker` loses nothing: a job commits its responses, state and event together before the ack, and a
 redelivery of a finished sheet does nothing. Try it: `docker compose kill ingest-worker` during an upload, then

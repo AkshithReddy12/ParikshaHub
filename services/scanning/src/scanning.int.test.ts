@@ -30,7 +30,14 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildScanning } from './app.js';
 import { ingestJobs, ingestSheet, type IngestDeps, type ScanningDatabase } from './ingest.js';
-import { answerSheet, manifestEntry, sheetConflict, sheetResponse, tables } from './schema.js';
+import {
+  answerSheet,
+  manifestEntry,
+  sheetConflict,
+  sheetResponse,
+  sheetScanHistory,
+  tables,
+} from './schema.js';
 import { S3SheetStore, type SheetStore } from './storage.js';
 
 /**
@@ -232,8 +239,14 @@ describe('Scenario 7: resumable answer-sheet upload (needs Postgres, RabbitMQ an
     expect(conflicts[0]!.otherObjectKey).not.toBe(sheet!.objectKey);
     expect(await events('SheetFlagged')).toHaveLength(1);
     expect(await sheets()).toBe(SAMPLE);
-    // The conflict is decided, so the batch can be committed; nothing waits on it.
+    // Every entry has an answer, so the batch can be committed, but it is not complete: the conflict needs review.
     expect((await hub.commit(sessionId)).status).toBe(200);
+    expect((await hub.session(sessionId)).body).toMatchObject({
+      status: 'COMMITTED',
+      complete: false,
+      conflictCount: 1,
+      problems: [{ sheetKey: original.sheetKey, problem: 'CONFLICT' }],
+    });
   });
 
   it('refuses a wrong checksum, a sheet outside the manifest, a changed manifest and another hub', async () => {
@@ -408,9 +421,149 @@ describe('Scenario 7: resumable answer-sheet upload (needs Postgres, RabbitMQ an
     const quarantined = await events('SheetQuarantined');
     expect(quarantined).toHaveLength(1);
     expect(quarantined[0]!.payload).toMatchObject({ hubId: 'HUB-01', batchId: batchE.batchId });
+    expect((await hub.commit(uploaded.session.sessionId)).status).toBe(200);
     expect((await hub.session(uploaded.session.sessionId)).body).toMatchObject({
+      status: 'COMMITTED',
       acceptedCount: 1,
       quarantinedCount: 1,
+      complete: false,
+      problems: [{ sheetKey: batchE.sheets[1]!.sheetKey, problem: 'QUARANTINED' }],
     });
+    corruptSession = uploaded.session.sessionId;
+    corruptSheet = batchE.sheets[1]!;
+  });
+
+  let corruptSession = '';
+  let corruptSheet: Batch['sheets'][number] | undefined;
+
+  it('replaces a quarantined scan with a rescan: kept in the history, ingested once more, batch complete', async () => {
+    const original = corruptSheet!;
+    const rescan: Batch = {
+      batchId: `${run}-F`,
+      examId: exam,
+      shiftId: 'S1',
+      sheets: [original],
+    };
+    const [before] = await database.db
+      .select()
+      .from(answerSheet)
+      .where(and(eq(answerSheet.examId, exam), eq(answerSheet.rollNo, original.rollNo)));
+    const uploaded = await hub.upload(rescan);
+    expect(uploaded.statuses).toEqual({ 201: 1 });
+    // A resend of the same rescan is not another scan.
+    const again = await hub.putSheet(
+      uploaded.session.sessionId,
+      original.sheetKey,
+      original.bytes,
+      original.sha256,
+    );
+    expect(again.status).toBe(200);
+
+    const [replaced] = await database.db
+      .select()
+      .from(answerSheet)
+      .where(eq(answerSheet.id, before!.id));
+    expect(replaced).toMatchObject({ state: 'RECEIVED', scanNo: 2, batchId: rescan.batchId });
+    expect(replaced!.sha256.toString('hex')).toBe(original.sha256);
+    const history = await database.db
+      .select()
+      .from(sheetScanHistory)
+      .where(eq(sheetScanHistory.sheetId, before!.id));
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      scanNo: 1,
+      state: 'QUARANTINED',
+      objectKey: before!.objectKey,
+      batchId: `${run}-E`,
+    });
+    expect(history[0]!.sha256.equals(before!.sha256)).toBe(true);
+    const sheetJobs = await database.db
+      .select()
+      .from(outbox)
+      .where(and(eq(outbox.eventType, 'IngestSheet'), eq(outbox.aggregateId, before!.id)));
+    expect(sheetJobs.map((j) => j.aggregateVersion).sort()).toEqual([1, 2]);
+
+    // Both jobs reach the worker (the first one late): the sheet is read once, from the rescan.
+    await database.db.transaction((tx) => ingestSheet(deps(), before!.id, tx));
+    await database.db.transaction((tx) => ingestSheet(deps(), before!.id, tx));
+    const accepted = (await events('SheetAccepted')).filter((e) => e.aggregateId === before!.id);
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0]!.aggregateVersion).toBe(2);
+    expect(
+      await count('SELECT count(*) AS n FROM sheet_response WHERE sheet_id = $1', [before!.id]),
+    ).toBe(150);
+
+    expect((await hub.commit(uploaded.session.sessionId)).status).toBe(200);
+    expect((await hub.session(uploaded.session.sessionId)).body).toMatchObject({
+      complete: true,
+      acceptedCount: 1,
+      problems: [],
+    });
+    // The batch whose scan was quarantined is complete too, now that its sheet is accepted.
+    expect((await hub.session(corruptSession)).body).toMatchObject({
+      complete: true,
+      acceptedCount: 2,
+      quarantinedCount: 0,
+      problems: [],
+    });
+    // An accepted sheet is never replaced: another scan of it now is a conflict.
+    const third = drawSheet({
+      examId: exam,
+      shiftId: 'S1',
+      rollNo: original.rollNo,
+      serial: original.serial,
+      responses: original.responses,
+      scan: 3,
+    });
+    const late = makeBatch({ batchId: `${run}-G`, examId: exam, count: 0 });
+    const { sessionId } = (
+      await hub.open({ ...late, sheets: [{ ...original, bytes: third, sha256: sha256Hex(third) }] })
+    ).body;
+    expect((await hub.putSheet(sessionId, original.sheetKey, third, sha256Hex(third))).status).toBe(
+      409,
+    );
+  });
+
+  it('keeps one sheet when two hubs send different images for a new sheet at the same moment', async () => {
+    const [sheet] = makeBatch({
+      batchId: `${run}-H`,
+      examId: exam,
+      count: 1,
+      firstRoll: 700,
+    }).sheets;
+    const other = drawSheet({
+      examId: exam,
+      shiftId: 'S1',
+      rollNo: sheet!.rollNo,
+      serial: sheet!.serial,
+      responses: sheet!.responses,
+      scan: 2,
+    });
+    const one: Batch = { batchId: `${run}-H1`, examId: exam, shiftId: 'S1', sheets: [sheet!] };
+    const two: Batch = {
+      ...one,
+      batchId: `${run}-H2`,
+      sheets: [{ ...sheet!, bytes: other, sha256: sha256Hex(other) }],
+    };
+    const [s1, s2] = await Promise.all([hub.open(one), otherHub.open(two)]);
+    const puts = await Promise.all([
+      hub.putSheet(s1.body.sessionId, sheet!.sheetKey, sheet!.bytes, sheet!.sha256),
+      otherHub.putSheet(s2.body.sessionId, sheet!.sheetKey, other, sha256Hex(other)),
+    ]);
+    expect(puts.map((p) => p.status).sort()).toEqual([201, 409]);
+    const rows = await database.db
+      .select()
+      .from(answerSheet)
+      .where(and(eq(answerSheet.examId, exam), eq(answerSheet.rollNo, sheet!.rollNo)));
+    expect(rows).toHaveLength(1);
+    expect(
+      await count(
+        "SELECT count(*) AS n FROM outbox WHERE event_type = 'IngestSheet' AND aggregate_id = $1",
+        [rows[0]!.id],
+      ),
+    ).toBe(1);
+    expect(
+      await count('SELECT count(*) AS n FROM sheet_conflict WHERE sheet_id = $1', [rows[0]!.id]),
+    ).toBe(1);
   });
 });
