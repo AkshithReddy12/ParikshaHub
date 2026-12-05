@@ -3,3 +3,7 @@ packages:
   - services/*
   - simulators/*
   - apps/*
+
+# esbuild comes in through dev tools (drizzle-kit, vitest); its install script only checks the binary.
+allowBuilds:
+  esbuild: false

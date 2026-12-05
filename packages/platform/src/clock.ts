@@ -74,6 +74,15 @@ export function describeClock(state: ClockState, wallMs: number) {
   return { now: new Date(now).toISOString(), mode: state.mode, offsetMs: now - wallMs };
 }
 
+/**
+ * Wall-clock time, for things that must not move with the platform clock: session expiry, signature freshness and
+ * rate-limit windows are security controls, not business deadlines.
+ */
+export const systemClock: Clock = {
+  now: () => new Date(),
+  nowMs: () => Date.now(),
+};
+
 /** A clock for unit tests: starts frozen at `start` and moves only when told. */
 export class ManualClock implements Clock {
   #ms: number;

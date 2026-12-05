@@ -1,6 +1,6 @@
-# ParikshaHub — one command: `docker compose up -d --build`
-# Step 1 (design baseline) defines the data stores and broker only. Services, workers, simulators and the
-# demo-data seeder are added to this file as they are built (see docs/solution.md §4).
+# ParikshaHub — one command: `pnpm run up` (or `make up`), which runs `docker compose up -d --build --wait`.
+# Services, workers, simulators and the demo-data seeder are added to this file as they are built
+# (see docs/solution.md §4). Every app container runs the same image; PH_COMPONENTS picks the component.
 
 name: parikshahub
 
@@ -8,6 +8,20 @@ x-healthcheck: &hc
   interval: 5s
   timeout: 5s
   retries: 20
+
+# Settings every app container shares. Local demo values only, never real secrets.
+x-app-env: &app-env
+  NODE_ENV: development
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  TEST_CONTROL_ENABLED: ${TEST_CONTROL_ENABLED:-true}
+  REDIS_URL: redis://redis:6379
+  AMQP_URL: amqp://${RABBITMQ_DEFAULT_USER:-ph}:${RABBITMQ_DEFAULT_PASS:-ph_local_only}@rabbitmq:5672
+  INTERNAL_IDENTITY_SECRET: ${INTERNAL_IDENTITY_SECRET:-local-internal-identity-secret}
+
+x-app: &app
+  build: .
+  image: parikshahub/app:local
+  restart: unless-stopped
 
 services:
   postgres:
@@ -57,6 +71,53 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+
+  # Creates any service database the volume does not have yet (idempotent; see the script).
+  postgres-init:
+    image: postgres:17-alpine
+    entrypoint: ["sh", "/init/01-databases.sh"]
+    environment:
+      PGHOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-ph_root}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-ph_root_local_only}
+    volumes:
+      - ./infra/postgres/init:/init:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  gateway:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: gateway
+      PORT: 8080
+      DATABASE_URL_GATEWAY: postgres://ph_gateway:ph_gateway_local_only@postgres:5432/ph_gateway
+      ECHO_URL: http://echo:3001
+      SEED_DEMO_USERS: "true"
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
+    ports: ["8080:8080"]
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/readyz || exit 1"]
+
+  # Sample service proving gateway → database → outbox → broker → consumer. Not exposed on the host.
+  echo:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: echo
+      PORT: 3001
+      DATABASE_URL_ECHO: postgres://ph_echo:ph_echo_local_only@postgres:5432/ph_echo
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3001/readyz || exit 1"]
 
 volumes:
   pgdata:

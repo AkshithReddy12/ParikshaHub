@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import pg from 'pg';
 
 /** Superuser URL of the local Postgres container (docker-compose.yml); override with TEST_DATABASE_ADMIN_URL. */
@@ -42,4 +44,73 @@ export async function createTestDatabase(
       }
     },
   };
+}
+
+export interface InjectOptions {
+  readonly method?: string;
+  readonly url: string;
+  readonly headers?: Record<string, string>;
+  /** Sent as JSON. */
+  readonly payload?: unknown;
+  /** Sent as is, for malformed bodies. */
+  readonly rawBody?: string;
+}
+
+export interface InjectedResponse {
+  readonly statusCode: number;
+  readonly headers: Record<string, string>;
+  readonly body: string;
+  json<T = unknown>(): T;
+}
+
+const servers = new WeakMap<object, Promise<{ server: Server; base: string }>>();
+
+/**
+ * Sends one request to an Express app over a real loopback socket (started on first use, on a free port) and reads
+ * the whole response. Close the servers with `closeInjected(app)` in `afterAll` when the test file keeps running.
+ */
+export async function inject(
+  app: (req: IncomingMessage, res: ServerResponse) => void,
+  options: InjectOptions,
+): Promise<InjectedResponse> {
+  let started = servers.get(app);
+  if (!started) {
+    started = new Promise((resolve, reject) => {
+      const server = createServer(app);
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () =>
+        resolve({ server, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }),
+      );
+    });
+    servers.set(app, started);
+  }
+  const { base } = await started;
+  const body =
+    options.rawBody ??
+    (options.payload === undefined ? undefined : JSON.stringify(options.payload));
+  const res = await fetch(`${base}${options.url}`, {
+    method: options.method ?? 'GET',
+    headers: {
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...options.headers,
+    },
+    ...(body === undefined ? {} : { body }),
+  });
+  const text = await res.text();
+  return {
+    statusCode: res.status,
+    headers: Object.fromEntries(res.headers.entries()),
+    body: text,
+    json: <T>() => JSON.parse(text) as T,
+  };
+}
+
+/** Closes the server `inject` started for `app`, if any. */
+export async function closeInjected(app: object): Promise<void> {
+  const started = servers.get(app);
+  if (!started) return;
+  servers.delete(app);
+  const { server } = await started;
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
 }

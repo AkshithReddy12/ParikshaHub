@@ -1,0 +1,17 @@
+{
+  "name": "@ph/runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Container entrypoint: starts the components listed in PH_COMPONENTS in one process (ADR-010)",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@ph/echo": "workspace:*",
+    "@ph/gateway": "workspace:*",
+    "@ph/platform": "workspace:*"
+  }
+}

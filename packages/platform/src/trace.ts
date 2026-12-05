@@ -57,6 +57,14 @@ export function runWithTrace<T>(ctx: TraceContext, fn: () => T): T {
   return storage.run(ctx, fn);
 }
 
+/**
+ * Makes `ctx` the current trace for the rest of the current asynchronous execution, e.g. from an HTTP server's
+ * per-request hook, where there is no callback to wrap.
+ */
+export function enterTrace(ctx: TraceContext): void {
+  storage.enterWith(ctx);
+}
+
 /** The trace of the request or job being handled, if any. */
 export function currentTrace(): TraceContext | undefined {
   return storage.getStore();

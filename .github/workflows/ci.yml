@@ -33,3 +33,22 @@ jobs:
       - name: Start Postgres, Redis and RabbitMQ
         run: docker compose up -d --wait postgres redis rabbitmq
       - run: pnpm test:integration
+
+  e2e:
+    name: One-command start and end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Start the whole stack and wait for health
+        run: pnpm run up
+      - run: pnpm test:e2e
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200

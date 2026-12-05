@@ -15,7 +15,7 @@ export default defineConfig({
         test: {
           name: 'unit',
           include: sources.map((s) => `${s}/*.test.ts`),
-          exclude: ['**/*.int.test.ts', '**/node_modules/**'],
+          exclude: ['**/*.int.test.ts', '**/*.e2e.test.ts', '**/node_modules/**'],
         },
       },
       {
@@ -26,6 +26,15 @@ export default defineConfig({
           include: sources.map((s) => `${s}/*.int.test.ts`),
           testTimeout: 20_000,
           hookTimeout: 30_000,
+        },
+      },
+      {
+        // Against the running stack: pnpm run up, then pnpm test:e2e (E2E_BASE_URL overrides the address).
+        extends: true,
+        test: {
+          name: 'e2e',
+          include: ['tests/e2e/**/*.e2e.test.ts'],
+          testTimeout: 30_000,
         },
       },
     ],

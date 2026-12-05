@@ -56,6 +56,14 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | `https://<host>` |
 | `TEST_CONTROL_ENABLED` | `true` | `true` on the demo (admin-only, audited); `false` in real production |
 | `*_SECRET` (HMAC, QR signing, field encryption key) | demo values in `.env.example` | generated per deploy |
+| `INTERNAL_IDENTITY_SECRET` | demo value | generated per deploy; the gateway signs the caller's identity with it and services verify it |
+| `PH_COMPONENTS` | one component per container | the bundle's components, e.g. `gateway,public-read,history` |
+| `PORT`, `PORT_<COMPONENT>` | per container | `PORT_<COMPONENT>` gives each component of a bundle its own port |
+| `SESSION_TTL_MINUTES` | `60` | `60` |
+| `RATE_LIMIT_PER_MINUTE` / `LOGIN_RATE_LIMIT_PER_MINUTE` | `600` / `10` per client address | same |
+| `TRUST_PROXY` | `false` | `true` (behind Caddy, the client address comes from `X-Forwarded-For`) |
+| `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production` |
+| `<SERVICE>_URL`, `SIMULATOR_URL_<NAME>` | `http://<service>:<port>` | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
 

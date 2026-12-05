@@ -346,6 +346,8 @@ Short ADRs. Each: context → decision → consequences.
 | decimal.js | Exact normalisation arithmetic with half-up rounding (FR-SCORE-008) |
 | pino | Structured JSON logs carrying `trace_id` |
 | bcryptjs | Password hashing without native build steps |
+| express-rate-limit + rate-limit-redis | Gateway rate limits, counted in Redis so every gateway replica shares them |
+| http-proxy-middleware | Gateway forwarding to services (streams bodies, strips client identity headers, adds the signed identity) |
 | vitest | Unit, integration and scenario tests |
 | fast-check | Random action sequences with shrinking (TEST-004) |
 | k6 (container) | Result lookup load test (TEST-005) |

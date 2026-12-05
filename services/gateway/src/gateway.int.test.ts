@@ -1,0 +1,292 @@
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import type { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+import {
+  ManualClock,
+  createDatabase,
+  createLogger,
+  loadConfig,
+  runMigrations,
+  verifyIdentity,
+  type Database,
+} from '@ph/platform';
+import { closeInjected, createTestDatabase, inject, type TestDatabase } from '@ph/platform/testing';
+import { eq } from 'drizzle-orm';
+import express, { type Express } from 'express';
+import { Redis } from 'ioredis';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildGateway, type ClockControl } from './app.js';
+import { gatewayEnvSchema } from './config.js';
+import { appUser, session, tables } from './schema.js';
+import { demoUsername, seedDemoUsers } from './seed.js';
+import { Sessions } from './sessions.js';
+
+const PASSWORD = 'demo-password-1';
+const SECRET = 'internal-secret-for-tests';
+const TRACE = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+describe('gateway (needs the Postgres container)', () => {
+  let testDb: TestDatabase;
+  let database: Database<typeof tables>;
+  let upstream: Server;
+  const apps: Express[] = [];
+  let upstreamUrl: string;
+  const seen: Record<string, unknown>[] = [];
+  const clockChanges: unknown[] = [];
+  const sessionClock = new ManualClock('2026-12-05T10:00:00Z');
+  const clock: ClockControl = {
+    describe: () => ({ mode: 'real' }),
+    change: (c) => Promise.resolve(void clockChanges.push(c)),
+  };
+  const faults: unknown[] = [];
+
+  const gateway = (env: Record<string, string> = {}) => {
+    const config = loadConfig(gatewayEnvSchema, {
+      REDIS_URL: 'redis://localhost:6379',
+      INTERNAL_IDENTITY_SECRET: SECRET,
+      TEST_CONTROL_ENABLED: 'true',
+      ECHO_URL: upstreamUrl,
+      SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
+      ...env,
+    });
+    const app = buildGateway({
+      config,
+      logger: createLogger({ service: 'gateway-test', level: 'silent' }),
+      sessions: new Sessions(database.db, sessionClock, 30 * 60_000),
+      clock,
+      fetch: ((url: string, init: RequestInit) => {
+        faults.push({ url, body: JSON.parse(init.body as string) as unknown });
+        return Promise.resolve(Response.json({ applied: true }));
+      }) as typeof fetch,
+    });
+    apps.push(app);
+    return app;
+  };
+
+  const login = async (app: Express, role: string, password = PASSWORD) =>
+    inject(app, {
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: demoUsername(role as never), password },
+    });
+  const tokenFor = async (app: Express, role: string) =>
+    (await login(app, role)).json<{ token: string }>().token;
+
+  beforeAll(async () => {
+    testDb = await createTestDatabase();
+    database = createDatabase({ url: testDb.url, tables });
+    await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
+    await seedDemoUsers(database.db, PASSWORD);
+    await seedDemoUsers(database.db, PASSWORD); // idempotent
+
+    const echo = express();
+    echo.use(express.json());
+    echo.all('/{*path}', (req, res) => {
+      seen.push({ url: req.url, headers: req.headers, body: req.body as unknown });
+      res.json({ ok: true, identity: verifyIdentity(req.headers, SECRET) ?? null });
+    });
+    upstream = await new Promise<Server>((resolve) => {
+      const s = echo.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    for (const app of apps) await closeInjected(app);
+    upstream?.closeAllConnections();
+    await new Promise((resolve) => upstream?.close(resolve));
+    await database?.close();
+    await testDb?.drop();
+  });
+
+  it('seeds one login per role and logs each in', async () => {
+    const app = gateway();
+    for (const role of ['CANDIDATE', 'BOARD_ADMIN', 'INVIGILATOR', 'DEPARTMENT', 'HUB']) {
+      const res = await login(app, role);
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ role, token: expect.any(String) as unknown });
+    }
+  });
+
+  it('refuses a wrong password and an unknown user the same way, and stores only token hashes', async () => {
+    const app = gateway();
+    const wrong = await login(app, 'BOARD_ADMIN', 'not-the-password');
+    const unknown = await inject(app, {
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: 'nobody', password: PASSWORD },
+    });
+    expect(wrong.statusCode).toBe(401);
+    expect(unknown.statusCode).toBe(401);
+    expect(wrong.json<{ error: { code: string } }>().error.code).toBe('INVALID_CREDENTIALS');
+    expect(unknown.json<{ error: { code: string } }>().error.code).toBe('INVALID_CREDENTIALS');
+
+    const token = await tokenFor(app, 'FINANCE');
+    const rows = await database.db.select().from(session);
+    expect(rows.every((r) => !r.tokenHash.toString('utf8').includes(token))).toBe(true);
+  });
+
+  it('rate-limits login attempts per address with 429 and Retry-After', async () => {
+    const app = gateway({ LOGIN_RATE_LIMIT_PER_MINUTE: '3' });
+    const codes = [];
+    for (let i = 0; i < 4; i += 1)
+      codes.push((await login(app, 'HELPDESK', 'wrong-password')).statusCode);
+    expect(codes).toEqual([401, 401, 401, 429]);
+    const limited = await login(app, 'HELPDESK');
+    expect(limited.headers['retry-after']).toBeDefined();
+    expect(limited.json<{ error: { code: string } }>().error.code).toBe('RATE_LIMITED');
+  });
+
+  it('shares rate-limit counters across gateway replicas through Redis', async () => {
+    const redis = new Redis('redis://localhost:6379');
+    try {
+      const prefix = `test:ratelimit:${randomUUID()}:`;
+      const replica = () =>
+        buildGateway({
+          config: loadConfig(gatewayEnvSchema, {
+            REDIS_URL: 'redis://localhost:6379',
+            INTERNAL_IDENTITY_SECRET: SECRET,
+            LOGIN_RATE_LIMIT_PER_MINUTE: '3',
+          }),
+          logger: createLogger({ service: 'gateway-test', level: 'silent' }),
+          sessions: new Sessions(database.db, sessionClock, 30 * 60_000),
+          redis,
+          rateLimitPrefix: prefix,
+        });
+      const [a, b] = [replica(), replica()];
+      apps.push(a, b);
+      const codes = [];
+      for (const app of [a, b, a, b])
+        codes.push((await login(app, 'HUB', 'wrong-password')).statusCode);
+      expect(codes).toEqual([401, 401, 401, 429]);
+      expect(await redis.keys(`${prefix}*`)).not.toEqual([]);
+    } finally {
+      redis.disconnect();
+    }
+  });
+
+  it('expires sessions, ends them on logout, and refuses disabled users', async () => {
+    const app = gateway();
+    const token = await tokenFor(app, 'CONTROLLER');
+    const auth = { authorization: `Bearer ${token}` };
+    expect((await inject(app, { url: '/api/v1/echo/x', headers: auth })).statusCode).toBe(200);
+    sessionClock.advance(31 * 60_000);
+    expect((await inject(app, { url: '/api/v1/echo/x', headers: auth })).statusCode).toBe(401);
+
+    const fresh = { authorization: `Bearer ${await tokenFor(app, 'CONTROLLER')}` };
+    expect(
+      (await inject(app, { method: 'POST', url: '/api/v1/auth/logout', headers: fresh }))
+        .statusCode,
+    ).toBe(204);
+    expect((await inject(app, { url: '/api/v1/echo/x', headers: fresh })).statusCode).toBe(401);
+
+    const evaluator = await tokenFor(app, 'EVALUATOR');
+    await database.db
+      .update(appUser)
+      .set({ disabled: true })
+      .where(eq(appUser.username, demoUsername('EVALUATOR')));
+    expect((await login(app, 'EVALUATOR')).statusCode).toBe(401);
+    expect(
+      (
+        await inject(app, {
+          url: '/api/v1/echo/x',
+          headers: { authorization: `Bearer ${evaluator}` },
+        })
+      ).statusCode,
+    ).toBe(401);
+  });
+
+  it('lets only BOARD_ADMIN use the test-control API', async () => {
+    const app = gateway();
+    const admin = { authorization: `Bearer ${await tokenFor(app, 'BOARD_ADMIN')}` };
+    const candidate = { authorization: `Bearer ${await tokenFor(app, 'CANDIDATE')}` };
+    expect((await inject(app, { url: '/api/v1/test/clock' })).statusCode).toBe(401);
+    expect((await inject(app, { url: '/api/v1/test/clock', headers: candidate })).statusCode).toBe(
+      403,
+    );
+    expect((await inject(app, { url: '/api/v1/test/clock', headers: admin })).statusCode).toBe(200);
+
+    const put = await inject(app, {
+      method: 'PUT',
+      url: '/api/v1/test/clock',
+      headers: admin,
+      payload: { mode: 'frozen', at: '2027-01-01T00:00:00Z' },
+    });
+    expect(put.statusCode).toBe(200);
+    expect(clockChanges).toEqual([{ mode: 'frozen', at: '2027-01-01T00:00:00Z' }]);
+    const bad = await inject(app, {
+      method: 'PUT',
+      url: '/api/v1/test/clock',
+      headers: admin,
+      payload: { mode: 'x' },
+    });
+    expect(bad.statusCode).toBe(422);
+
+    const fault = await inject(app, {
+      method: 'PUT',
+      url: '/api/v1/test/faults/payment',
+      headers: admin,
+      payload: { timeoutRate: 0.5 },
+    });
+    expect(fault.statusCode).toBe(200);
+    expect(faults).toEqual([
+      { url: 'http://payment-sim.test/control/faults', body: { timeoutRate: 0.5 } },
+    ]);
+    const notRunning = await inject(app, {
+      method: 'PUT',
+      url: '/api/v1/test/faults/sms',
+      headers: admin,
+      payload: {},
+    });
+    expect(notRunning.statusCode).toBe(503);
+  });
+
+  it('has no test-control API at all when TEST_CONTROL_ENABLED is false', async () => {
+    const app = gateway({ TEST_CONTROL_ENABLED: 'false' });
+    const admin = { authorization: `Bearer ${await tokenFor(app, 'BOARD_ADMIN')}` };
+    expect((await inject(app, { url: '/api/v1/test/clock', headers: admin })).statusCode).toBe(404);
+  });
+
+  it('forwards to the service with a signed identity and the same trace, never the client’s own identity headers', async () => {
+    const app = gateway();
+    const candidate = await tokenFor(app, 'CANDIDATE');
+    seen.length = 0;
+    const res = await inject(app, {
+      method: 'POST',
+      url: '/api/v1/echo?x=1',
+      headers: {
+        authorization: `Bearer ${candidate}`,
+        traceparent: TRACE,
+        'x-ph-identity': 'forged',
+        'x-ph-identity-sig': 'forged',
+      },
+      payload: { message: 'hi' },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json<{ identity: { role: string; candidateId?: string } }>();
+    expect(body.identity.role).toBe('CANDIDATE');
+    expect(body.identity.candidateId).toBeDefined();
+    const forwarded = seen[0] as { url: string; headers: Record<string, string>; body: unknown };
+    expect(forwarded.url).toBe('/echo?x=1');
+    expect(forwarded.body).toEqual({ message: 'hi' });
+    expect(forwarded.headers.authorization).toBeUndefined();
+    expect(forwarded.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-/);
+    expect(res.headers['x-trace-id']).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+  });
+
+  it('answers 401 without forwarding when not logged in, and 503 when the service is down', async () => {
+    const app = gateway();
+    seen.length = 0;
+    expect((await inject(app, { url: '/api/v1/echo/1' })).statusCode).toBe(401);
+    expect(seen).toEqual([]);
+    const down = gateway({ ECHO_URL: 'http://127.0.0.1:1' });
+    const token = await tokenFor(down, 'CANDIDATE');
+    const res = await inject(down, {
+      url: '/api/v1/echo/1',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(res.statusCode).toBe(503);
+    expect(res.json<{ error: { code: string } }>().error.code).toBe('UNAVAILABLE');
+  });
+});
