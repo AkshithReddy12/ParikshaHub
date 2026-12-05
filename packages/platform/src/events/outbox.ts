@@ -38,23 +38,46 @@ export class Outbox {
     return this.#insert(tx, job, queue);
   }
 
+  /**
+   * Adds many events for `ph.events` with multi-row inserts (for bulk fan-out such as one `AllocationChanged` per
+   * candidate). Same guarantees as `add`: they commit with `tx` or not at all, and publish in the order given.
+   */
+  async addMany<P>(tx: Tx, events: readonly NewEvent<P>[]): Promise<number> {
+    for (let i = 0; i < events.length; i += ADD_MANY_ROWS) {
+      const rows = events
+        .slice(i, i + ADD_MANY_ROWS)
+        .map((event) =>
+          toRow(createEnvelope(event, this.options.producer, this.options.clock), null),
+        );
+      await tx.insert(outbox).values(rows);
+    }
+    return events.length;
+  }
+
   async #insert<P>(tx: Tx, event: NewEvent<P>, jobQueue: string | null): Promise<Envelope<P>> {
     const envelope = createEnvelope(event, this.options.producer, this.options.clock);
-    await tx.insert(outbox).values({
-      eventId: envelope.eventId,
-      eventType: envelope.type,
-      schemaVersion: envelope.schemaVersion,
-      aggregateType: envelope.aggregate.type,
-      aggregateId: envelope.aggregate.id,
-      aggregateVersion: envelope.aggregate.version,
-      payload: envelope.payload,
-      traceId: envelope.traceId,
-      causationId: envelope.causationId ?? null,
-      jobQueue,
-      occurredAt: new Date(envelope.occurredAt),
-    });
+    await tx.insert(outbox).values(toRow(envelope, jobQueue));
     return envelope;
   }
+}
+
+/** Rows per insert in `addMany`: 12 columns each, well under Postgres's 65,535 parameters. */
+const ADD_MANY_ROWS = 1_000;
+
+function toRow(envelope: Envelope, jobQueue: string | null): typeof outbox.$inferInsert {
+  return {
+    eventId: envelope.eventId,
+    eventType: envelope.type,
+    schemaVersion: envelope.schemaVersion,
+    aggregateType: envelope.aggregate.type,
+    aggregateId: envelope.aggregate.id,
+    aggregateVersion: envelope.aggregate.version,
+    payload: envelope.payload,
+    traceId: envelope.traceId,
+    causationId: envelope.causationId ?? null,
+    jobQueue,
+    occurredAt: new Date(envelope.occurredAt),
+  };
 }
 
 type OutboxRow = typeof outbox.$inferSelect;

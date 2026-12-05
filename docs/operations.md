@@ -73,6 +73,8 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PAYMENT_CALLBACK_URL` (simulator) | `http://gateway:8080/api/v1/callbacks/payment` | same |
 | `EXAM_FEE_PAISE` / `FEE_WAIVER_CATEGORIES` | `50000` / `SC,ST` | same |
 | `ORDER_TTL_MINUTES` / `STATUS_CHECK_AFTER_SECONDS` / `LATE_CHECK_AFTER_MINUTES` | `30` / `120` / `120` (platform clock) | same |
+| `SEED_DEMO_CATALOG` (catalog) | `true`: 30 districts, 450 centres, 3 shifts, 200 to 1,200 seats per centre-shift, 30 ground-floor seats of which 10 scribe slots, proximity policy v1 | same |
+| `S3_BUCKET_ALLOCATION` / `ALLOCATION_CHUNK_SIZE` (allocation-worker) | `ph-allocation` / `5000` placements per transaction | same |
 | `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
@@ -129,25 +131,60 @@ which covers this demo for the review period. A budget alarm at $20 is set on th
   extrapolates to the production shape.
 - No real payment, SMS, WhatsApp, hub or department integration: the simulators run on the instance.
 
-## 2. Admit-card release
+## 2. Seat allocation (Scenario 2)
+
+1. The catalog seeds and publishes the centres; allocation projects them (`GET /api/v1/admin/allocation/seats`).
+2. The controller requests a base run: `POST /api/v1/admin/allocation/runs {"examId":"EXAM-2026"}`, then polls
+   `GET /api/v1/admin/allocation/runs/{runId}` (`written` / `total` show progress) until `COMPUTED`.
+3. Check `summary` and `GET /api/v1/admin/allocation/exceptions`, then approve:
+   `POST /api/v1/admin/allocation/runs/{runId}/approve`. Only then are the `AllocationChanged` events sent.
+4. Resolve the exceptions: `POST /api/v1/admin/allocation/runs {"examId":..., "resolveExceptions": true}` seats each
+   unplaced candidate in the nearest free seat (proximity hops from their preferences); approve it the same way.
+5. `{"examId":..., "verifyOnly": true}` later recomputes the finalised snapshot and must give the same result hash
+   (`"runId"` names a resolution run to verify instead of the base run).
+
+If the worker dies mid-run, the job is redelivered and resumes after the last committed chunk; nothing to do by hand.
+A run that cannot finish ends `FAILED` with a reason code in `error` and its claims rolled back: `CONFIG_CHANGED`
+(a centre-shift's capacity or status changed after the snapshot), `CENTRE_INACTIVE`, `CAPACITY_CHECK_FAILED`,
+`SEAT_CONFLICT`. Request a new run. A run stuck for any other reason (e.g. its job dead-lettered) can be discarded by
+the controller: `POST /api/v1/admin/allocation/runs/{runId}/discard` (not a finalised run).
+
+The base run's exceptions are a property of the demo data, not of the algorithm: the load generator skews demand
+towards city districts (some first preferences ask for twice their seats), so 3,222 candidates find no seat in their
+three preferences or the districts next to them, although the demo has 9.4 lakh seats for 9 lakh candidates. The
+resolution run seats them further away.
+
+Measured on a laptop (Windows, Docker Desktop, the whole stack running), 9 lakh candidates against the demo catalog
+(9.4 lakh seats), through the API: snapshot 16 s, compute 2 s, chunked writes 54 s, so the run is `COMPUTED` in 74 s
+against the 10-minute budget; after approval the 8.97 lakh `AllocationChanged` events are in the outbox 89 s later.
+The worker peaked at 463 MB (`NODE_OPTIONS=--max-old-space-size=512`, inside the 768 MB workers budget). Base result:
+8,96,778 seated (87.5% first preference, 1.9% a nearby district), every accessibility candidate seated, 3,222 listed as
+`NO_SEAT_IN_RANGE`. The resolution run then seats all 3,222 (2,181 two proximity hops away, 1,041 three) in 2.2 s of
+work; it starts once the relay has drained the base run's events (95 s from request to `COMPUTED` in this run). End
+state: all 9,00,000 candidates seated, no centre-shift over capacity. The run alone, without the stack: `ALLOC_LOAD=900000 pnpm exec vitest run --project integration
+scale` (about 71 s). On the stack, load 9 lakh candidates with
+`docker compose exec allocation node node_modules/@ph/allocation/dist/load-cli.js --candidates 900000` (local only; it refuses
+`DEPLOYED=true`) and request a run as above.
+
+## 3. Admit-card release
 
 _TODO (after Scenario 4/5/6 are built): worker count, measured cards per minute, priority queue behaviour, S3 request
 cost, read-model capacity for status checks._
 
-## 3. Result day
+## 4. Result day
 
 _TODO (after Scenario 12/13 and the load test): read-model capacity, measured lookups per second and where it
 struggles, notification drain time with WhatsApp + SMS, what scales, what breaks first._
 
-## 4. Keeping marks and money correct
+## 5. Keeping marks and money correct
 
 _TODO: outbox/inbox, constraints, reconciliation jobs and the invariant checker, with how each is monitored._
 
-## 5. Monitoring and alerts
+## 6. Monitoring and alerts
 
 _TODO: metrics and alert thresholds from NFR-OPS-003/004._
 
-## 6. Production shape (beyond the demo)
+## 7. Production shape (beyond the demo)
 
 _TODO: managed data services (RDS with synchronous standby for RPO 0, Amazon S3, Amazon MQ cluster, ElastiCache with
 replicas) via env changes only, ECS services per component with autoscaling on queue depth, CloudFront in front of

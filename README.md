@@ -53,6 +53,14 @@ shows ₹500 due at `GET /api/v1/me/fees`; `POST /api/v1/me/fees/{id}/orders` re
 `POST /api/v1/test/simulators/payment/release`; with `PUT /api/v1/test/clock` in between, the second callback arrives an
 hour later. `tests/e2e/scenario1-payment.e2e.test.ts` runs exactly this.
 
+**Allocating seats (Scenario 2).** The catalog seeds the demo exam's 450 centres (log in as `demo.board_admin`, see
+`GET /api/v1/admin/catalog/centres`). As `demo.controller`, `POST /api/v1/admin/allocation/runs` with
+`{"examId":"EXAM-2026"}` queues a base run over every candidate whose fee is paid or waived; poll
+`GET /api/v1/admin/allocation/runs/{runId}`, read `GET /api/v1/admin/allocation/exceptions`, then
+`POST /api/v1/admin/allocation/runs/{runId}/approve` to send the seats out. `{"examId":"EXAM-2026",
+"resolveExceptions":true}` then seats the unplaced candidates in the nearest free seats (approve it too).
+docs/operations.md §2 has the 9 lakh load run. `tests/e2e/scenario2-allocation.e2e.test.ts` runs this through the stack.
+
 ### Developing
 
 Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; `npm i -g pnpm` or `corepack enable`).

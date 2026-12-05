@@ -218,9 +218,15 @@ importers:
 
   apps/runner:
     dependencies:
+      '@ph/allocation':
+        specifier: workspace:*
+        version: link:../../services/allocation
       '@ph/application':
         specifier: workspace:*
         version: link:../../services/application
+      '@ph/catalog':
+        specifier: workspace:*
+        version: link:../../services/catalog
       '@ph/echo':
         specifier: workspace:*
         version: link:../../services/echo
@@ -274,6 +280,49 @@ importers:
         specifier: ^0.31.11
         version: 0.31.11
 
+  services/allocation:
+    dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1185.0
+        version: 3.1185.0
+      '@ph/platform':
+        specifier: workspace:*
+        version: link:../../packages/platform
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
+      ioredis:
+        specifier: ^6.1.1
+        version: 6.1.1
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      uuid:
+        specifier: ^14.0.3
+        version: 14.0.3
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@ph/catalog':
+        specifier: workspace:*
+        version: link:../catalog
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      drizzle-kit:
+        specifier: ^0.31.11
+        version: 0.31.11
+
   services/application:
     dependencies:
       '@aws-sdk/client-s3':
@@ -282,6 +331,34 @@ importers:
       '@aws-sdk/s3-request-presigner':
         specifier: ^3.1185.0
         version: 3.1185.0
+      '@ph/platform':
+        specifier: workspace:*
+        version: link:../../packages/platform
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
+      ioredis:
+        specifier: ^6.1.1
+        version: 6.1.1
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      drizzle-kit:
+        specifier: ^0.31.11
+        version: 0.31.11
+
+  services/catalog:
+    dependencies:
       '@ph/platform':
         specifier: workspace:*
         version: link:../../packages/platform
@@ -1162,10 +1239,6 @@ packages:
   '@rolldown/pluginutils@1.1.1':
     resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
 
-  '@smithy/core@3.41.1':
-    resolution: {integrity: sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==}
-    engines: {node: '>=18.0.0'}
-
   '@smithy/core@3.42.0':
     resolution: {integrity: sha512-qyh3zXvxCWOLWa6cyQEsyEDDIwUoBExz6cp5Aj2LOwbO3mgrFB8POL0wggbCXRrUt7gRDkgmVH3w2TP/UBiuFA==}
     engines: {node: '>=18.0.0'}
@@ -1184,10 +1257,6 @@ packages:
 
   '@smithy/signature-v4@5.7.6':
     resolution: {integrity: sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==}
-    engines: {node: '>=18.0.0'}
-
-  '@smithy/types@4.20.0':
-    resolution: {integrity: sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==}
     engines: {node: '>=18.0.0'}
 
   '@smithy/types@4.21.0':
@@ -2953,11 +3022,6 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.1': {}
 
-  '@smithy/core@3.41.1':
-    dependencies:
-      '@smithy/types': 4.20.0
-      tslib: 2.9.1
-
   '@smithy/core@3.42.0':
     dependencies:
       '@smithy/types': 4.21.0
@@ -2971,24 +3035,20 @@ snapshots:
 
   '@smithy/fetch-http-handler@5.8.1':
     dependencies:
-      '@smithy/core': 3.41.1
-      '@smithy/types': 4.20.0
+      '@smithy/core': 3.42.0
+      '@smithy/types': 4.21.0
       tslib: 2.9.1
 
   '@smithy/node-http-handler@4.14.2':
     dependencies:
-      '@smithy/core': 3.41.1
-      '@smithy/types': 4.20.0
+      '@smithy/core': 3.42.0
+      '@smithy/types': 4.21.0
       tslib: 2.9.1
 
   '@smithy/signature-v4@5.7.6':
     dependencies:
       '@smithy/core': 3.42.0
       '@smithy/types': 4.21.0
-      tslib: 2.9.1
-
-  '@smithy/types@4.20.0':
-    dependencies:
       tslib: 2.9.1
 
   '@smithy/types@4.21.0':

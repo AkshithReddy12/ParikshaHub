@@ -10,7 +10,9 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@ph/allocation": "workspace:*",
     "@ph/application": "workspace:*",
+    "@ph/catalog": "workspace:*",
     "@ph/echo": "workspace:*",
     "@ph/gateway": "workspace:*",
     "@ph/payment": "workspace:*",

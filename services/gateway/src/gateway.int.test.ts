@@ -53,6 +53,8 @@ describe('gateway (needs the Postgres container)', () => {
       ECHO_URL: upstreamUrl,
       APPLICATION_URL: upstreamUrl,
       PAYMENT_URL: upstreamUrl,
+      CATALOG_URL: upstreamUrl,
+      ALLOCATION_URL: upstreamUrl,
       SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
       ...env,
     });
@@ -395,6 +397,31 @@ describe('gateway (needs the Postgres container)', () => {
       '/me/fees',
       '/me/orders/x',
       '/callbacks/payment',
+    ]);
+  });
+
+  it('routes exam setup to board administrators and allocation to the controller and board administrators', async () => {
+    const app = gateway();
+    const as = async (role: 'BOARD_ADMIN' | 'CONTROLLER' | 'CANDIDATE') => ({
+      authorization: `Bearer ${await tokenFor(app, role)}`,
+    });
+    const [admin, controller, candidate] = [
+      await as('BOARD_ADMIN'),
+      await as('CONTROLLER'),
+      await as('CANDIDATE'),
+    ];
+    seen.length = 0;
+    const status = async (url: string, headers: Record<string, string>) =>
+      (await inject(app, { url: `/api/v1${url}`, headers })).statusCode;
+    expect(await status('/admin/catalog/centres', admin)).toBe(200);
+    expect(await status('/admin/catalog/centres', controller)).toBe(403);
+    expect(await status('/admin/allocation/runs?examId=E', controller)).toBe(200);
+    expect(await status('/admin/allocation/runs?examId=E', admin)).toBe(200);
+    expect(await status('/admin/allocation/runs?examId=E', candidate)).toBe(403);
+    expect(seen.map((s) => (s as { url: string }).url)).toEqual([
+      '/admin/catalog/centres',
+      '/admin/allocation/runs?examId=E',
+      '/admin/allocation/runs?examId=E',
     ]);
   });
 

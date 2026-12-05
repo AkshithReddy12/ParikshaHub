@@ -69,7 +69,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | Queue | Producer | Consumer (container) | Message | Prefetch | Retry ladder | DLQ | Notes |
 |---|---|---|---|---|---|---|---|
 | `{service}.events` | outbox relays | each service's event handler | events (§6) | 50 | 5 s, 30 s, 5 min | `{service}.events.dlq` | Inbox dedup |
-| `allocation.runs` | allocation | allocation-worker | `RunAllocation` | 1 | 30 s ×3 | `allocation.runs.dlq` | One run per exam at a time (Postgres advisory lock) |
+| `allocation.runs` | allocation | allocation-worker | `RunAllocation`, `PublishAllocations` | 1 | 30 s ×3 | `allocation.runs.dlq` | One run per exam at a time (Postgres session advisory lock held for the job). Resumable: chunks commit with the run's progress |
 | `cards.priority` | admitcard | card-worker (dedicated consumer) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.dlq` | Reissues: photo change, reallocation |
 | `cards.bulk` | admitcard | card-worker | `GenerateCard` | 4 | 5 s, 30 s, 5 min | `cards.dlq` | Bulk release |
 | `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 | 5 s, 30 s, 5 min | `scan.ingest.dlq` | Corrupt image → quarantine, not retry |
@@ -143,7 +143,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|
-| `CentreShiftConfigured` | 1.0 | `centreShiftId, centreCode, districtCode, shiftId, generalSeats, groundFloorSeats, scribeSlots, status, venue{name,address,startsAt,reportingAt,gateClosesAt}, version` | allocation, admitcard |
+| `CentreShiftConfigured` | 1.0 | `centreShiftId, examId, centreCode, districtCode, shiftId, generalSeats, groundFloorSeats, scribeSlots, status, venue{name,address,startsAt,reportingAt,gateClosesAt}, version` (full state; emitted on every capacity, venue or shift-time change) | allocation, admitcard |
 | `CentreCancelled` | 1.0 | `centreShiftIds[], reason, effectiveAt` | allocation |
 | `ProximityPolicyPublished` | 1.0 | `version, policy{district: nearby[]}` | allocation |
 | `PostConfigured` | 1.0 | `postId, departmentId, title, vacancies` | results |
@@ -168,8 +168,8 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | Event | v | Payload | Consumers |
 |---|---|---|---|
 | `AllocationRunCompleted` | 1.0 | `runId, examId, runNo, type, snapshotHash, algorithmVersion, resultHash, allocatedCount, exceptionCount` | (history, admin) |
-| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn) | admitcard, scanning, evaluation, notification |
-| `AllocationExceptionRaised` | 1.0 | `candidateId, runId, reason` | (admin) |
+| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, scanning, evaluation, notification |
+| `AllocationExceptionRaised` | 1.0 | `candidateId, examId, runId, reason` (`NO_ACCESSIBLE_SEAT` / `NO_SEAT_IN_RANGE`), written with the run's chunk | (admin) |
 
 ### admitcard
 
@@ -233,7 +233,8 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 
 | Job | Queue | Body | Idempotency |
 |---|---|---|---|
-| `RunAllocation` | `allocation.runs` | `runId` | run status machine; finalised runs no-op |
+| `RunAllocation` | `allocation.runs` | `runId` | run status machine (computed, finalised and failed runs no-op); chunks commit with `written`, so a redelivery resumes; result hash must match on resume |
+| `PublishAllocations` | `allocation.runs` | `runId` | queued on approval; batches commit with the run's `publish_cursor`, then `published_at` |
 | `GenerateCard` | `cards.priority` / `cards.bulk` | `candidateId, cardVersion` | deterministic object key; status row; stale version → ack and skip |
 | `IngestSheet` | `scan.ingest` | `sessionId, sheetKey, objectKey, sha256` | unique logical sheet key |
 | `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | chunk status; unique mark per (sheet, key version) |

@@ -27,6 +27,14 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
     { prefix: '/me/fees', upstream: config.PAYMENT_URL, access: candidate },
     { prefix: '/me/orders', upstream: config.PAYMENT_URL, access: candidate },
     { prefix: '/callbacks/payment', upstream: config.PAYMENT_URL, access: 'public' },
+    // catalog: exam setup (board administrators); allocation: runs and seats (controller; board admins may read,
+    // and the allocation service allows writes to the controller only)
+    { prefix: '/admin/catalog', upstream: config.CATALOG_URL, access: ['BOARD_ADMIN'] },
+    {
+      prefix: '/admin/allocation',
+      upstream: config.ALLOCATION_URL,
+      access: ['CONTROLLER', 'BOARD_ADMIN'],
+    },
   ];
 }
 
