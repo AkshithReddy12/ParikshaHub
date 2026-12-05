@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   check:
-    name: Format, lint, build, typecheck, test
+    name: Format, lint, build, typecheck, unit and integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,3 +30,6 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Start Postgres and Redis
+        run: docker compose up -d --wait postgres redis
+      - run: pnpm test:integration

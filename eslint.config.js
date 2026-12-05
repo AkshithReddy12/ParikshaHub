@@ -30,5 +30,23 @@ export default tseslint.config(
       eqeqeq: ['error', 'always'],
     },
   },
+  {
+    // Platform time only (ADR-006): read the clock from @ph/platform so tests and scenarios can move it.
+    files: ['**/*.ts'],
+    ignores: ['packages/platform/src/clock.ts', 'packages/platform/src/testing.ts', '**/*.test.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "CallExpression[callee.object.name='Date'][callee.property.name='now']",
+          message: 'Use the platform clock (clock.now()) instead of Date.now().',
+        },
+        {
+          selector: "NewExpression[callee.name='Date'][arguments.length=0]",
+          message: 'Use the platform clock (clock.now()) instead of new Date().',
+        },
+      ],
+    },
+  },
   prettier,
 );
