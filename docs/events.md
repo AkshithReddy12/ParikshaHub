@@ -56,9 +56,13 @@ ph.dlx      (direct, durable)     routing key: {queue}             -> {queue}.dl
 Each consuming service declares one quorum queue per service for events, `{service}.events`, bound to the
 routing keys it needs (listed in §6). Each work queue in §3 is a quorum queue bound on `ph.jobs`.
 
-All queues: `x-queue-type=quorum`, `x-delivery-limit=10`, `x-dead-letter-exchange=ph.dlx`,
-`x-dead-letter-strategy=at-least-once`, `x-overflow=reject-publish` (producers get a nack and keep the outbox row
-unpublished rather than dropping it).
+All work and event queues: `x-queue-type=quorum`, `x-delivery-limit=10`, `x-dead-letter-exchange=ph.dlx`,
+`x-dead-letter-routing-key={queue}`, `x-dead-letter-strategy=at-least-once`, `x-overflow=reject-publish` (producers
+get a nack and keep the outbox row unpublished rather than dropping it).
+
+Retry rungs `{queue}.retry.{n}` are durable classic queues with a fixed `x-message-ttl` that dead-letter back to
+`{queue}` through the default exchange. DLQs `{queue}.dlq` are durable classic queues: they have no delivery limit,
+so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` declares all three.
 
 ## 3. Queues
 
@@ -76,7 +80,9 @@ unpublished rather than dropping it).
 | `payment.reconcile` | payment (scheduler) | payment-reconciler | `QueryOrderStatus` | 10 | platform-clock schedule | `payment.reconcile.dlq` | Pending > 2 min; failed once more after 2 h |
 | `refund.reconcile` | payment (scheduler) | payment-reconciler | `QueryRefundStatus` / `SendRefund` | 10 | platform-clock schedule | `refund.reconcile.dlq` | |
 
-Every DLQ has a depth alert and a replay command: `npm run dlq -- replay <queue> [--id <messageId>]`.
+Every DLQ has a depth alert and a command to inspect and replay it: `pnpm dlq list <queue>` and
+`pnpm dlq replay <queue> [--id <messageId>]`. Replay sends the message back to `<queue>` with its retry count reset,
+and removes it from the DLQ only after the broker confirms the copy.
 
 ## 4. Delivery and retry rules
 

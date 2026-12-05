@@ -81,6 +81,13 @@ const stripParams = (text: string): string => {
   return at === -1 ? text : `${text.slice(0, at)}\nparams: ${REDACTED}`;
 };
 
+/** A one-line, PII-safe description of an error, for message headers such as `x-error`. */
+export function safeErrorMessage(err: unknown, maxLength = 500): string {
+  const text =
+    err instanceof Error ? `${err.name}: ${stripParams(err.message)}` : 'Non-error value thrown';
+  return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
+}
+
 /** Serialises an error for logging without the values that were bound into a failed query. */
 export function serializeError(err: unknown, depth = 0): unknown {
   if (!(err instanceof Error)) return scrub(err, depth);
