@@ -1,0 +1,15 @@
+# TLS for the public demo (NFR-SEC-004). PUBLIC_HOST is a domain pointed at the instance's Elastic IP,
+# or <elastic-ip-with-dashes>.sslip.io when no domain is available.
+{$PUBLIC_HOST} {
+	encode gzip
+	# API, simulator callbacks and public endpoints go to the gateway (edge bundle).
+	handle /api/* {
+		reverse_proxy edge:8080
+	}
+	# The React build is served as static files.
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

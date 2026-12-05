@@ -1,0 +1,21 @@
+{
+  "name": "parikshahub",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ParikshaHub: recruitment exam platform from application to final selection",
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "simulators/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "tsc -b",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "eslint ."
+  }
+}

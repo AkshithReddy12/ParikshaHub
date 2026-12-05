@@ -1,0 +1,14 @@
+{
+  "_comment": "Local demo credentials only. Each service gets its own identity scoped to the buckets it owns, plus read-only grants on immutable keys it is allowed to read (ADR-004).",
+  "identities": [
+    { "name": "admin", "credentials": [{ "accessKey": "ph_admin_local", "secretKey": "ph_admin_local_secret" }], "actions": ["Admin", "Read", "Write", "List", "Tagging"] },
+    { "name": "application", "credentials": [{ "accessKey": "ph_application_local", "secretKey": "ph_application_local_secret" }], "actions": ["Read:ph-application", "Write:ph-application", "List:ph-application"] },
+    { "name": "admitcard", "credentials": [{ "accessKey": "ph_admitcard_local", "secretKey": "ph_admitcard_local_secret" }], "actions": ["Read:ph-cards", "Write:ph-cards", "List:ph-cards", "Read:ph-application"] },
+    { "name": "scanning", "credentials": [{ "accessKey": "ph_scanning_local", "secretKey": "ph_scanning_local_secret" }], "actions": ["Read:ph-scanning", "Write:ph-scanning", "List:ph-scanning"] },
+    { "name": "allocation", "credentials": [{ "accessKey": "ph_allocation_local", "secretKey": "ph_allocation_local_secret" }], "actions": ["Read:ph-allocation", "Write:ph-allocation", "List:ph-allocation"] },
+    { "name": "evaluation", "credentials": [{ "accessKey": "ph_evaluation_local", "secretKey": "ph_evaluation_local_secret" }], "actions": ["Read:ph-evaluation", "Write:ph-evaluation", "List:ph-evaluation", "Read:ph-scanning"] },
+    { "name": "results", "credentials": [{ "accessKey": "ph_results_local", "secretKey": "ph_results_local_secret" }], "actions": ["Read:ph-results", "Write:ph-results", "List:ph-results", "Read:ph-evaluation"] },
+    { "name": "notification", "credentials": [{ "accessKey": "ph_notification_local", "secretKey": "ph_notification_local_secret" }], "actions": ["Read:ph-results", "Write:ph-notification", "Read:ph-notification"] },
+    { "name": "public_read", "credentials": [{ "accessKey": "ph_public_read_local", "secretKey": "ph_public_read_local_secret" }], "actions": ["Read:ph-results"] }
+  ]
+}

@@ -1,0 +1,942 @@
+# ParikshaHub — Data Model
+
+Each service owns one PostgreSQL namespace (ADR-002): its own database locally, its own schema on the shared RDS
+instance in the AWS demo, always reached through its own login role. Table names below are unqualified; each service
+sets `search_path` to its `DB_SCHEMA`. The DDL below is the **design contract**; the Drizzle schema in
+`services/<name>/src/db/schema.ts` must produce exactly these tables, constraints and indexes, and the generated
+migrations in `services/<name>/drizzle/` are the source of truth at runtime.
+
+Conventions:
+
+- IDs are `uuid` (v7, time-ordered) unless a natural key exists. Money is `bigint` **paise** (₹500 = 50000).
+- Every timestamp is `timestamptz` and comes from the **platform clock**, not `now()`, except `received_at`-style
+  audit columns that record wall time deliberately.
+- Personal data that is not needed in clear is stored encrypted (`*_enc bytea`, AES-256-GCM) with a lookup hash
+  (`*_hash`) where equality search is needed.
+- Constraints that enforce a brief invariant are tagged `-- INV n`.
+
+Contents: [Shared tables](#0-shared-tables-in-every-service) ·
+[gateway](#1-gateway-identity) · [application](#2-application) · [catalog](#3-catalog) · [payment](#4-payment) ·
+[allocation](#5-allocation) · [admitcard](#6-admitcard) · [scanning](#7-scanning) · [evaluation](#8-evaluation) ·
+[results](#9-results) · [notification](#10-notification) · [public-read](#11-public-read) · [history](#12-history) ·
+[Object storage keys](#13-object-storage-keys) · [Projections](#14-projections-what-each-service-copies-from-events)
+
+---
+
+## 0. Shared tables (in every service)
+
+```sql
+-- Transactional outbox. Written in the same transaction as the state change. Never pruned during an exam cycle.
+CREATE TABLE outbox (
+  seq               bigserial PRIMARY KEY,           -- publish order within this service
+  event_id          uuid        NOT NULL UNIQUE,
+  event_type        text        NOT NULL,            -- e.g. 'FeePaid'
+  schema_version    text        NOT NULL,            -- '1.0', '2.0'
+  aggregate_type    text        NOT NULL,
+  aggregate_id      text        NOT NULL,
+  aggregate_version bigint      NOT NULL,
+  payload           jsonb       NOT NULL,
+  trace_id          text        NOT NULL,
+  causation_id      uuid,                            -- event or command that caused this one
+  occurred_at       timestamptz NOT NULL,            -- platform clock
+  published_at      timestamptz                      -- set by the relay after broker confirm
+);
+CREATE INDEX outbox_unpublished ON outbox (seq) WHERE published_at IS NULL;
+-- schema_version is part of the key so a v1 + v2 dual-publish during a major migration (events.md §5) never collides.
+CREATE UNIQUE INDEX outbox_aggregate_version ON outbox (aggregate_type, aggregate_id, aggregate_version, event_type, schema_version);
+
+-- Inbox: one row per (consumer, event) processed, written in the same transaction as the effect.
+CREATE TABLE inbox (
+  consumer     text        NOT NULL,                 -- queue/handler name
+  event_id     uuid        NOT NULL,
+  processed_at timestamptz NOT NULL,
+  PRIMARY KEY (consumer, event_id)
+);
+
+-- Last applied aggregate version per projected aggregate (drop older, detect gaps).
+CREATE TABLE projection_cursor (
+  aggregate_type    text   NOT NULL,
+  aggregate_id      text   NOT NULL,
+  applied_version   bigint NOT NULL,
+  PRIMARY KEY (aggregate_type, aggregate_id)
+);
+
+-- Delayed work on platform time (ADR-006).
+CREATE TABLE scheduled_job (
+  id          uuid PRIMARY KEY,
+  job_type    text        NOT NULL,
+  dedup_key   text        NOT NULL UNIQUE,           -- e.g. 'reconcile:order:<id>:2'
+  payload     jsonb       NOT NULL,
+  due_at      timestamptz NOT NULL,
+  released_at timestamptz,
+  trace_id    text        NOT NULL
+);
+CREATE INDEX scheduled_job_due ON scheduled_job (due_at) WHERE released_at IS NULL;
+-- Release (any number of replicas): in ONE transaction,
+--   SELECT ... WHERE released_at IS NULL AND due_at <= :platformNow ORDER BY due_at LIMIT n FOR UPDATE SKIP LOCKED;
+--   insert the job into the outbox; set released_at = :platformNow.
+-- A job is therefore released exactly once, and never before its due time on the platform clock.
+
+-- Append-only audit, hash-chained (FR-AUD-001..003).
+CREATE TABLE audit_event (
+  seq          bigserial PRIMARY KEY,
+  actor        text        NOT NULL,                 -- user id or 'service:<name>'
+  action       text        NOT NULL,
+  entity_type  text        NOT NULL,
+  entity_id    text        NOT NULL,
+  summary      jsonb       NOT NULL,                 -- masked before/after
+  trace_id     text        NOT NULL,
+  at           timestamptz NOT NULL,
+  prev_hash    bytea,
+  hash         bytea       NOT NULL                  -- sha256(prev_hash || canonical row)
+);
+-- Trigger: audit_event rejects UPDATE and DELETE.
+```
+
+---
+
+## 1. gateway (identity)
+
+```sql
+CREATE TYPE role AS ENUM ('CANDIDATE','BOARD_ADMIN','CONTROLLER','FINANCE','SUBJECT_EXPERT',
+                          'EVALUATOR','HELPDESK','INVIGILATOR','DEPARTMENT','HUB');
+CREATE TABLE app_user (
+  id             uuid PRIMARY KEY,
+  username       text NOT NULL UNIQUE,
+  password_hash  text NOT NULL,                      -- bcrypt
+  role           role NOT NULL,
+  candidate_id   uuid,                               -- CANDIDATE only
+  department_id  text,                               -- DEPARTMENT only
+  hub_id         text,                               -- HUB only
+  centre_shift_id text,                              -- INVIGILATOR scope
+  disabled       boolean NOT NULL DEFAULT false,
+  CHECK ((role = 'CANDIDATE') = (candidate_id IS NOT NULL))
+);
+CREATE TABLE session (
+  id          uuid PRIMARY KEY,                      -- opaque token = random 256-bit, stored hashed
+  token_hash  bytea NOT NULL UNIQUE,
+  user_id     uuid NOT NULL REFERENCES app_user(id),
+  expires_at  timestamptz NOT NULL
+);
+```
+
+---
+
+## 2. application
+
+```sql
+CREATE TYPE application_status AS ENUM ('DRAFT','SUBMITTED','WITHDRAWN');
+CREATE TABLE application (
+  id                    uuid PRIMARY KEY,
+  exam_id               text NOT NULL,
+  candidate_id          uuid NOT NULL,                       -- from gateway user
+  roll_no               text UNIQUE,                         -- assigned at submit
+  status                application_status NOT NULL,
+  submitted_at          timestamptz,                         -- immutable once set (trigger), D-15 / FR-APP-012
+  full_name             text NOT NULL,
+  dob                   date NOT NULL,
+  gender                text NOT NULL,
+  guardian_name         text NOT NULL,
+  mobile_enc            bytea NOT NULL,
+  mobile_hash           bytea NOT NULL,
+  whatsapp_capable      boolean NOT NULL,
+  photo_id_type         text NOT NULL,
+  photo_id_enc          bytea NOT NULL,
+  photo_id_last4        text NOT NULL,
+  category              text NOT NULL,                       -- GEN / SC / ST / ...
+  fee_waiver_claimed    boolean NOT NULL,
+  district_prefs        text[] NOT NULL CHECK (cardinality(district_prefs) = 3),
+  post_prefs            text[] NOT NULL CHECK (cardinality(post_prefs) BETWEEN 1 AND 5),
+  needs_ground_floor    boolean NOT NULL DEFAULT false,
+  needs_scribe          boolean NOT NULL DEFAULT false,
+  photo_version         int  NOT NULL DEFAULT 1,
+  photo_key             text NOT NULL,                       -- photos/{id}/v{n}.jpg
+  signature_key         text NOT NULL,
+  version               bigint NOT NULL DEFAULT 1,           -- aggregate version for events
+  UNIQUE (exam_id, candidate_id),
+  CHECK (NOT needs_scribe OR needs_ground_floor)             -- scribe seats are ground-floor seats (D-03)
+);
+
+CREATE TABLE photo_version (
+  application_id uuid NOT NULL REFERENCES application(id),
+  version        int  NOT NULL,
+  object_key     text NOT NULL,
+  sha256         bytea NOT NULL,
+  uploaded_at    timestamptz NOT NULL,
+  PRIMARY KEY (application_id, version)
+);
+
+CREATE TABLE document_type (                                  -- per exam, FR-DOC-001
+  exam_id        text NOT NULL,
+  code           text NOT NULL,                               -- MARKS_10TH, CASTE, DISABILITY, PHOTO_ID, ...
+  required_when  text NOT NULL,                               -- ALWAYS | CATEGORY_CLAIM | ACCESSIBILITY | POST_REQUIRES | CONFIG
+  max_bytes      int  NOT NULL DEFAULT 2097152,
+  PRIMARY KEY (exam_id, code)
+);
+CREATE TYPE doc_review AS ENUM ('PENDING_REVIEW','ACCEPTED','REJECTED');
+CREATE TABLE application_document (
+  application_id uuid NOT NULL REFERENCES application(id),
+  doc_type       text NOT NULL,
+  version        int  NOT NULL,
+  object_key     text NOT NULL,                               -- docs/{applicationId}/{type}/v{n}
+  sha256         bytea NOT NULL,
+  content_type   text NOT NULL,
+  bytes          int  NOT NULL,
+  review_status  doc_review NOT NULL DEFAULT 'PENDING_REVIEW',
+  review_reason  text,
+  uploaded_at    timestamptz NOT NULL,
+  PRIMARY KEY (application_id, doc_type, version),
+  UNIQUE (application_id, doc_type, sha256)                   -- same file again = no new version (FR-DOC-005)
+);
+
+CREATE TABLE application_window (                             -- per exam, platform-clock times
+  exam_id               text PRIMARY KEY,
+  opens_at              timestamptz NOT NULL,
+  closes_at             timestamptz NOT NULL,
+  correction_closes_at  timestamptz NOT NULL,
+  photo_cutoff_hours    int NOT NULL DEFAULT 48,
+  CHECK (opens_at < closes_at AND closes_at < correction_closes_at)
+);
+-- correction_audit = audit_event rows with action 'APPLICATION_CORRECTED' (masked before/after).
+```
+
+---
+
+## 3. catalog
+
+```sql
+CREATE TABLE exam (
+  id           text PRIMARY KEY,
+  name         text NOT NULL,
+  timezone     text NOT NULL DEFAULT 'Asia/Kolkata',
+  fee_paise    bigint NOT NULL DEFAULT 50000,
+  objection_fee_paise bigint NOT NULL DEFAULT 10000
+);
+CREATE TABLE district (code text PRIMARY KEY, name text NOT NULL);
+CREATE TABLE proximity_policy (                               -- versioned, FR-CENT-005
+  version       int  NOT NULL,
+  district_code text NOT NULL REFERENCES district(code),
+  nearby        text[] NOT NULL,                              -- ordered
+  PRIMARY KEY (version, district_code)
+);
+CREATE TABLE centre (
+  code          text PRIMARY KEY,                             -- sort order for allocation
+  district_code text NOT NULL REFERENCES district(code),
+  name          text NOT NULL,
+  address       text NOT NULL
+);
+CREATE TABLE shift (
+  id            text PRIMARY KEY,                             -- 'S1','S2','S3' (sort order)
+  exam_id       text NOT NULL REFERENCES exam(id),
+  starts_at     timestamptz NOT NULL,
+  reporting_at  timestamptz NOT NULL,
+  gate_closes_at timestamptz NOT NULL,
+  paper_id      text NOT NULL UNIQUE                          -- different paper per shift
+);
+CREATE TYPE centre_shift_status AS ENUM ('ACTIVE','CANCELLED');
+CREATE TABLE centre_shift (
+  id               text PRIMARY KEY,                          -- '{centre}:{shift}'
+  centre_code      text NOT NULL REFERENCES centre(code),
+  shift_id         text NOT NULL REFERENCES shift(id),
+  general_seats    int  NOT NULL CHECK (general_seats >= 0),
+  ground_floor_seats int NOT NULL CHECK (ground_floor_seats >= 0),
+  scribe_slots     int  NOT NULL CHECK (scribe_slots >= 0 AND scribe_slots <= ground_floor_seats),
+  status           centre_shift_status NOT NULL DEFAULT 'ACTIVE',
+  version          bigint NOT NULL DEFAULT 1,
+  UNIQUE (centre_code, shift_id)
+);
+-- Total seats = general_seats + ground_floor_seats. Brief range 200..1,200 is validated in the API.
+CREATE TABLE department (
+  id            text PRIMARY KEY,
+  name          text NOT NULL,
+  webhook_url   text NOT NULL,
+  secret_ref    text NOT NULL                                 -- name of the secret, never the secret
+);
+CREATE TABLE post (
+  id            text PRIMARY KEY,
+  exam_id       text NOT NULL REFERENCES exam(id),
+  department_id text NOT NULL REFERENCES department(id),
+  title         text NOT NULL,
+  vacancies     int  NOT NULL CHECK (vacancies > 0)
+);
+CREATE TABLE publication_schedule (
+  exam_id       text PRIMARY KEY REFERENCES exam(id),
+  publish_at    timestamptz NOT NULL                          -- the announced minute
+);
+```
+
+---
+
+## 4. payment
+
+```sql
+CREATE TYPE obligation_kind   AS ENUM ('EXAM_FEE','OBJECTION_FEE');
+CREATE TYPE obligation_status AS ENUM ('DUE','PAID','WAIVED','CANCELLED');
+CREATE TABLE fee_obligation (
+  id              uuid PRIMARY KEY,
+  kind            obligation_kind NOT NULL,
+  source_id       text NOT NULL,                              -- application id or objection id
+  candidate_id    uuid NOT NULL,
+  amount_paise    bigint NOT NULL CHECK (amount_paise >= 0),
+  status          obligation_status NOT NULL,
+  paid_order_id   uuid,
+  version         bigint NOT NULL DEFAULT 1,
+  UNIQUE (kind, source_id)                                    -- one obligation per application / objection
+);
+
+CREATE TYPE order_status AS ENUM ('CREATED','PENDING','SUCCESS','FAILED');
+CREATE TABLE payment_order (
+  id              uuid PRIMARY KEY,                           -- sent to the gateway as idempotency key
+  obligation_id   uuid NOT NULL REFERENCES fee_obligation(id),
+  amount_paise    bigint NOT NULL,
+  status          order_status NOT NULL,
+  gateway_ref     text UNIQUE,
+  created_at      timestamptz NOT NULL,
+  expires_at      timestamptz NOT NULL,
+  resolved_at     timestamptz
+);
+-- D-10 / FR-PAY-003: at most one open order per obligation.
+CREATE UNIQUE INDEX one_open_order ON payment_order (obligation_id)
+  WHERE status IN ('CREATED','PENDING');                      -- INV 1
+
+CREATE TABLE gateway_event (                                  -- raw, stored before processing (FR-PAY-005)
+  gateway_event_id text PRIMARY KEY,                          -- INV 1: processed once
+  order_id        uuid,
+  kind            text NOT NULL,                              -- CALLBACK | STATUS_QUERY | REFUND_CALLBACK
+  reported_status text NOT NULL,
+  raw             jsonb NOT NULL,
+  signature_ok    boolean NOT NULL,
+  received_at     timestamptz NOT NULL,
+  processed_at    timestamptz
+);
+
+CREATE TYPE ledger_kind AS ENUM ('CHARGE','DUPLICATE_CHARGE','REFUND');
+CREATE TABLE ledger_entry (                                   -- append-only (trigger)
+  id              uuid PRIMARY KEY,
+  obligation_id   uuid NOT NULL REFERENCES fee_obligation(id),
+  order_id        uuid REFERENCES payment_order(id),
+  refund_id       uuid,
+  kind            ledger_kind NOT NULL,
+  amount_paise    bigint NOT NULL,                            -- +charge, -refund
+  at              timestamptz NOT NULL,
+  UNIQUE (order_id, kind)
+);
+CREATE UNIQUE INDEX one_charge_per_obligation ON ledger_entry (obligation_id)
+  WHERE kind = 'CHARGE';                                      -- INV 1
+
+CREATE TYPE refund_status AS ENUM ('REQUESTED','SENT','CONFIRMED','FAILED_RETRYABLE');
+CREATE TABLE refund (
+  id              uuid PRIMARY KEY,
+  source_type     text NOT NULL,                              -- 'OBJECTION_UPHELD' | 'DUPLICATE_ORDER'
+  source_id       text NOT NULL,                              -- objection id or duplicate order id
+  order_id        uuid NOT NULL REFERENCES payment_order(id),
+  amount_paise    bigint NOT NULL,
+  status          refund_status NOT NULL,
+  gateway_refund_id text UNIQUE,
+  attempts        int NOT NULL DEFAULT 0,
+  UNIQUE (source_type, source_id)                             -- INV 1: refunded exactly once
+);
+CREATE UNIQUE INDEX one_refund_per_order ON refund (order_id);
+```
+
+**Resolving an order to SUCCESS** (callback, status query, or a late `FAILED → SUCCESS` per D-13) runs in one
+transaction that starts with `SELECT … FROM fee_obligation WHERE id = $1 FOR UPDATE`. With the obligation locked it:
+inserts the `gateway_event` (conflict = already processed, stop), moves the order to `SUCCESS`, then either inserts the
+`CHARGE` ledger row and sets `paid_order_id` + `PAID` + `FeePaid` outbox row (first success), or inserts
+`DUPLICATE_CHARGE` + a `refund(source_type='DUPLICATE_ORDER')` + `DuplicateChargeDetected` (any later success).
+The lock serialises concurrent callbacks for the same obligation so the outcome is decided by logic, and the unique
+indexes above remain the backstop if that logic is ever wrong.
+
+---
+
+## 5. allocation
+
+```sql
+-- Projection of eligible candidates (from ApplicationSubmitted/Corrected + FeePaid/FeeWaived).
+CREATE TABLE alloc_candidate (
+  candidate_id       uuid PRIMARY KEY,
+  application_id     uuid NOT NULL UNIQUE,
+  exam_id            text NOT NULL,
+  submitted_at       timestamptz NOT NULL,
+  district_prefs     text[] NOT NULL,
+  needs_ground_floor boolean NOT NULL,
+  needs_scribe       boolean NOT NULL,
+  fee_settled        boolean NOT NULL DEFAULT false          -- PAID or WAIVED (D-15)
+);
+-- Projection of capacity (from catalog events), plus live counters. INV 2.
+CREATE TABLE seat_counter (
+  centre_shift_id    text PRIMARY KEY,
+  district_code      text NOT NULL,
+  centre_code        text NOT NULL,
+  shift_id           text NOT NULL,
+  status             text NOT NULL,                           -- ACTIVE | CANCELLED
+  cap_general        int NOT NULL,
+  cap_ground_floor   int NOT NULL,
+  cap_scribe         int NOT NULL,
+  used_general       int NOT NULL DEFAULT 0,
+  used_ground_floor  int NOT NULL DEFAULT 0,                  -- includes scribe seats
+  used_scribe        int NOT NULL DEFAULT 0,
+  released_gf_to_general int NOT NULL DEFAULT 0,              -- D-03 step 3
+  CHECK (used_scribe <= cap_scribe),
+  CHECK (used_ground_floor + released_gf_to_general <= cap_ground_floor),
+  CHECK (used_general <= cap_general + released_gf_to_general),
+  CHECK (status = 'ACTIVE' OR (used_general = 0 AND used_ground_floor = 0))  -- after delta run completes
+);
+
+CREATE TABLE allocation_snapshot (
+  id                 uuid PRIMARY KEY,
+  exam_id            text NOT NULL,
+  frozen_at          timestamptz NOT NULL,
+  proximity_version  int NOT NULL,
+  snapshot_hash      bytea NOT NULL,                          -- sha256 of canonical input
+  object_key         text NOT NULL                            -- snapshot body in object storage
+);
+CREATE TYPE run_type   AS ENUM ('BASE','DELTA');
+CREATE TYPE run_status AS ENUM ('QUEUED','RUNNING','COMPUTED','FINALISED','FAILED');
+CREATE TABLE allocation_run (
+  id                 uuid PRIMARY KEY,
+  exam_id            text NOT NULL,
+  run_no             int  NOT NULL,                           -- 1 = base, 2.. = deltas
+  type               run_type NOT NULL,
+  snapshot_id        uuid NOT NULL REFERENCES allocation_snapshot(id),
+  parent_run_id      uuid REFERENCES allocation_run(id),
+  algorithm_version  text NOT NULL,
+  cause              jsonb NOT NULL,                          -- e.g. {"centreCancelled": "C123:S2"}
+  status             run_status NOT NULL,
+  result_hash        bytea,
+  approved_by        text,
+  UNIQUE (exam_id, run_no),
+  CHECK ((type = 'BASE') = (parent_run_id IS NULL))
+);
+CREATE TYPE seat_kind AS ENUM ('GENERAL','GROUND_FLOOR','SCRIBE');
+CREATE TABLE allocation (
+  id                 uuid PRIMARY KEY,
+  run_id             uuid NOT NULL REFERENCES allocation_run(id),
+  candidate_id       uuid NOT NULL,
+  exam_id            text NOT NULL,
+  centre_shift_id    text NOT NULL REFERENCES seat_counter(centre_shift_id),
+  seat_kind          seat_kind NOT NULL,
+  allocation_version int  NOT NULL,                           -- 1, 2, ... per candidate
+  active             boolean NOT NULL,
+  UNIQUE (candidate_id, allocation_version)
+);
+CREATE UNIQUE INDEX one_active_seat ON allocation (candidate_id, exam_id) WHERE active;   -- INV 3
+
+CREATE TABLE allocation_exception (
+  candidate_id       uuid NOT NULL,
+  run_id             uuid NOT NULL REFERENCES allocation_run(id),
+  reason             text NOT NULL,                           -- NO_ACCESSIBLE_SEAT | NO_SEAT_IN_RANGE
+  resolved_run_id    uuid REFERENCES allocation_run(id),
+  PRIMARY KEY (candidate_id, run_id)
+);
+```
+
+---
+
+## 6. admitcard
+
+```sql
+-- Projection of printable data (from application + allocation + catalog events). Owned copy; PII stays in this DB.
+CREATE TABLE card_subject (
+  candidate_id       uuid PRIMARY KEY,
+  roll_no            text NOT NULL,
+  application_id     uuid NOT NULL,
+  printable          jsonb NOT NULL,                          -- name, dob, gender, guardian, id type + last4
+  photo_key          text NOT NULL,
+  photo_version      int  NOT NULL,
+  signature_key      text NOT NULL,
+  centre_shift_id    text,
+  allocation_version int,
+  venue              jsonb                                    -- centre name/address, shift times, accessibility
+);
+
+CREATE TYPE card_status AS ENUM ('PENDING','QUEUED','GENERATING','READY','FAILED','SUPERSEDED','WITHDRAWN');
+CREATE TABLE admit_card (
+  candidate_id       uuid NOT NULL,
+  version            int  NOT NULL,
+  status             card_status NOT NULL,
+  allocation_version int  NOT NULL,
+  photo_version      int  NOT NULL,
+  object_key         text,                                    -- cards/{candidateId}/v{version}.pdf
+  sha256             bytea,
+  qr_token_hash      bytea NOT NULL UNIQUE,                   -- sha256 of the signed token
+  generated_at       timestamptz,
+  invalidated_at     timestamptz,
+  invalid_reason     text,
+  PRIMARY KEY (candidate_id, version)
+);
+CREATE UNIQUE INDEX one_current_card ON admit_card (candidate_id)
+  WHERE status NOT IN ('SUPERSEDED','WITHDRAWN');             -- INV 8
+CREATE UNIQUE INDEX one_object_per_card ON admit_card (object_key) WHERE object_key IS NOT NULL;
+
+CREATE TYPE job_priority AS ENUM ('PRIORITY','BULK');
+CREATE TABLE card_job (
+  candidate_id       uuid NOT NULL,
+  card_version       int  NOT NULL,
+  priority           job_priority NOT NULL,
+  enqueue_seq        bigserial,                               -- queue position = count ahead in same priority
+  status             text NOT NULL,                           -- QUEUED | DONE | DEAD
+  attempts           int  NOT NULL DEFAULT 0,
+  PRIMARY KEY (candidate_id, card_version)                    -- one job per (candidate, version): FR-CARD-002
+);
+```
+
+---
+
+## 7. scanning
+
+```sql
+CREATE TYPE session_status AS ENUM ('OPEN','COMMITTED');
+CREATE TABLE upload_session (
+  id             uuid PRIMARY KEY,
+  hub_id         text NOT NULL,
+  batch_id       text NOT NULL,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  manifest_count int  NOT NULL,
+  manifest_hash  bytea NOT NULL,
+  status         session_status NOT NULL,
+  opened_at      timestamptz NOT NULL,
+  committed_at   timestamptz,
+  UNIQUE (hub_id, batch_id)                                   -- re-upload of a batch reopens the same session
+);
+CREATE TYPE entry_status AS ENUM ('EXPECTED','RECEIVED','ACCEPTED','QUARANTINED','DUPLICATE','CONFLICT');
+CREATE TABLE manifest_entry (
+  session_id     uuid NOT NULL REFERENCES upload_session(id),
+  sheet_key      text NOT NULL,                               -- '{exam}:{shift}:{roll}:{serial}'
+  sha256         bytea NOT NULL,
+  status         entry_status NOT NULL,
+  object_key     text,
+  PRIMARY KEY (session_id, sheet_key)
+);
+
+CREATE TYPE sheet_state AS ENUM ('RECEIVED','ACCEPTED','NEEDS_REVIEW','QUARANTINED','ABSENT_WITH_SHEET',
+                                 'MISSING_SHEET','UNRESOLVABLE','SCORABLE');
+CREATE TABLE answer_sheet (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text NOT NULL,
+  sheet_serial   text NOT NULL,
+  sha256         bytea NOT NULL,
+  object_key     text NOT NULL,                               -- sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png
+  hub_id         text NOT NULL,
+  batch_id       text NOT NULL,
+  state          sheet_state NOT NULL,
+  uploaded_at    timestamptz NOT NULL,
+  version        bigint NOT NULL DEFAULT 1,
+  UNIQUE (exam_id, shift_id, roll_no, sheet_serial)           -- INV 4: no duplicate logical sheet
+);
+CREATE TABLE sheet_conflict (                                 -- same key, different checksum: never overwrite
+  sheet_id       uuid NOT NULL REFERENCES answer_sheet(id),
+  other_sha256   bytea NOT NULL,
+  other_object_key text NOT NULL,
+  hub_id         text NOT NULL,
+  batch_id       text NOT NULL,
+  at             timestamptz NOT NULL,
+  PRIMARY KEY (sheet_id, other_sha256)
+);
+CREATE TABLE sheet_response (                                 -- FR-SCAN-009; re-scoring never re-reads images
+  sheet_id       uuid NOT NULL REFERENCES answer_sheet(id),
+  q_no           smallint NOT NULL CHECK (q_no BETWEEN 1 AND 150),
+  marked         text NOT NULL,                               -- '', 'A', 'AC', '?' (unreadable)
+  PRIMARY KEY (sheet_id, q_no)
+);
+
+CREATE TABLE attendance_record (                              -- raw, idempotent by record id (FR-ATT-002)
+  record_id      text PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text NOT NULL,
+  status         text NOT NULL,                               -- PRESENT | ABSENT
+  effective_at   timestamptz NOT NULL,
+  source         text NOT NULL,
+  received_at    timestamptz NOT NULL
+);
+CREATE TABLE attendance_state (                               -- latest effective_at wins (FR-ATT-005)
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text NOT NULL,
+  status         text NOT NULL,
+  effective_at   timestamptz NOT NULL,
+  winning_record text NOT NULL REFERENCES attendance_record(record_id),
+  conflict_open  boolean NOT NULL DEFAULT false,
+  version        bigint NOT NULL DEFAULT 1,
+  PRIMARY KEY (exam_id, shift_id, roll_no)
+);
+```
+
+---
+
+## 8. evaluation
+
+```sql
+-- Projection of sheets (from SheetAccepted/SheetFlagged; responses travel in the event).
+CREATE TABLE eval_sheet (
+  sheet_id       uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text,                                        -- null until review confirms an unreadable roll number
+  candidate_id   uuid,
+  sha256         bytea NOT NULL,
+  responses      text[] NOT NULL CHECK (cardinality(responses) = 150),
+  state          text NOT NULL                                -- SCORABLE | NEEDS_REVIEW | ABSENT_WITH_SHEET | UNRESOLVABLE
+);
+CREATE UNIQUE INDEX one_sheet_per_roll ON eval_sheet (exam_id, shift_id, roll_no) WHERE roll_no IS NOT NULL;
+
+CREATE TYPE key_status AS ENUM ('PROVISIONAL','REVISED','FINAL');
+CREATE TABLE key_version (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  number         int  NOT NULL,
+  status         key_status NOT NULL,
+  reason         text NOT NULL,
+  parent_id      uuid REFERENCES key_version(id),
+  publish_batch  uuid NOT NULL,                               -- FR-KEY-006: one batch applies to all shifts named, atomically
+  content_hash   bytea NOT NULL,
+  published_at   timestamptz NOT NULL,
+  UNIQUE (shift_id, number)
+);
+CREATE UNIQUE INDEX one_final_key ON key_version (shift_id) WHERE status = 'FINAL';
+CREATE TABLE key_question (
+  key_version_id uuid NOT NULL REFERENCES key_version(id),
+  q_no           smallint NOT NULL CHECK (q_no BETWEEN 1 AND 150),
+  accepted       text[] NOT NULL,                             -- {'B'} or {'B','D'}; empty when dropped
+  dropped        boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (key_version_id, q_no),
+  CHECK (dropped OR cardinality(accepted) >= 1)
+);
+
+CREATE TYPE objection_status AS ENUM ('AWAITING_PAYMENT','PAID','UPHELD','REJECTED','CANCELLED');
+CREATE TABLE objection (
+  id             uuid PRIMARY KEY,
+  candidate_id   uuid NOT NULL,
+  shift_id       text NOT NULL,
+  q_no           smallint NOT NULL,
+  reason         text NOT NULL,
+  status         objection_status NOT NULL,
+  filed_at       timestamptz NOT NULL,
+  UNIQUE (candidate_id, shift_id, q_no)                       -- FR-OBJ-001
+);
+CREATE TABLE objection_decision (
+  shift_id       text NOT NULL,
+  q_no           smallint NOT NULL,
+  decision       text NOT NULL,                               -- UPHELD_ANSWER_CHANGED | UPHELD_OPTION_ADDED | UPHELD_DROPPED | REJECTED
+  reason         text NOT NULL,
+  decided_by     text NOT NULL,
+  decided_at     timestamptz NOT NULL,
+  resulting_key_version uuid REFERENCES key_version(id),
+  PRIMARY KEY (shift_id, q_no)
+);
+
+-- Expected candidates per shift: one row per allocated candidate, updated from attendance and sheets.
+-- This is what "every expected sheet has a terminal state" (FR-RES-003) and the per-shift normalisation gate
+-- (FR-SCORE-007) are computed from. A present candidate with no sheet has no eval_sheet row, so it is tracked here.
+CREATE TABLE eval_expected (
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text NOT NULL,
+  candidate_id   uuid NOT NULL,
+  attendance     text NOT NULL DEFAULT 'UNKNOWN',             -- UNKNOWN | PRESENT | ABSENT | CONFLICT
+  sheet_id       uuid REFERENCES eval_sheet(sheet_id),
+  state          text NOT NULL DEFAULT 'AWAITING',            -- AWAITING | SCORED | ABSENT | NEEDS_REVIEW | MISSING_SHEET | UNRESOLVABLE
+  board_decision jsonb,                                       -- {decidedBy, reason, at} for MISSING_SHEET / UNRESOLVABLE (D-06)
+  PRIMARY KEY (exam_id, shift_id, roll_no),
+  CHECK (state NOT IN ('MISSING_SHEET','UNRESOLVABLE') OR board_decision IS NOT NULL)
+);
+-- Terminal states: SCORED, ABSENT, MISSING_SHEET, UNRESOLVABLE. A shift's normalisation freezes only when every
+-- PRESENT row is terminal and no row is CONFLICT or NEEDS_REVIEW.
+
+CREATE TABLE review_task (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  roll_no        text,                                        -- null when the roll number itself is unreadable
+  sheet_id       uuid REFERENCES eval_sheet(sheet_id),        -- null for MISSING_SHEET tasks (present, no sheet)
+  kind           text NOT NULL,                               -- UNREADABLE_ROLL | UNREADABLE_RESPONSES | CHECKSUM_CONFLICT | ATTENDANCE_CONFLICT | MISSING_SHEET
+  status         text NOT NULL,                               -- OPEN | RESOLVED | TERMINAL
+  assignee       text,
+  outcome        jsonb,
+  decided_by     text,
+  reason         text,
+  CHECK (sheet_id IS NOT NULL OR kind = 'MISSING_SHEET'),
+  CHECK (sheet_id IS NOT NULL OR roll_no IS NOT NULL)
+);
+CREATE UNIQUE INDEX one_task_per_sheet_kind ON review_task (sheet_id, kind) WHERE sheet_id IS NOT NULL;
+CREATE UNIQUE INDEX one_missing_task ON review_task (exam_id, shift_id, roll_no) WHERE kind = 'MISSING_SHEET';
+
+CREATE TABLE scoring_run (
+  id             uuid PRIMARY KEY,
+  shift_id       text NOT NULL,
+  key_version_id uuid NOT NULL REFERENCES key_version(id),
+  saga_id        uuid,
+  total_chunks   int  NOT NULL,
+  status         text NOT NULL,                               -- RUNNING | COMPLETED | FAILED
+  UNIQUE (shift_id, key_version_id)
+);
+CREATE TABLE scoring_chunk (
+  run_id         uuid NOT NULL REFERENCES scoring_run(id),
+  chunk_no       int  NOT NULL,
+  first_sheet    uuid NOT NULL,                               -- deterministic ranges by sheet_id order
+  last_sheet     uuid NOT NULL,
+  status         text NOT NULL,                               -- PENDING | DONE
+  completed_at   timestamptz,
+  PRIMARY KEY (run_id, chunk_no)
+);
+CREATE TABLE mark (
+  id             uuid PRIMARY KEY,
+  sheet_id       uuid NOT NULL REFERENCES eval_sheet(sheet_id),
+  sheet_sha256   bytea NOT NULL,                              -- INV 5: image the mark came from
+  key_version_id uuid NOT NULL REFERENCES key_version(id),    -- INV 5
+  scoring_rule_version text NOT NULL,
+  run_id         uuid NOT NULL REFERENCES scoring_run(id),
+  raw            numeric(7,2) NOT NULL,
+  correct        smallint NOT NULL,
+  wrong          smallint NOT NULL,
+  blank          smallint NOT NULL,
+  dropped_awarded smallint NOT NULL,
+  per_question   jsonb NOT NULL,                              -- [{q, marked, accepted, outcome, delta}]
+  withdrawn      boolean NOT NULL DEFAULT false,              -- FR-ATT-004
+  UNIQUE (sheet_id, key_version_id)                           -- INV 4: scored once per key version
+);
+
+CREATE TABLE normalisation_version (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  number         int  NOT NULL,
+  key_versions   jsonb NOT NULL,                              -- {shiftId: keyVersionId}
+  shift_stats    jsonb NOT NULL,                              -- {shiftId: {n, mean, sd}} exact decimals as strings
+  overall_stats  jsonb NOT NULL,                              -- {n, mean, sd}
+  rule_version   text NOT NULL,                               -- 'pop-sd/half-up/2dp'
+  reason         text NOT NULL,
+  result_hash    bytea NOT NULL,
+  created_at     timestamptz NOT NULL,
+  UNIQUE (exam_id, number)
+);
+CREATE TABLE normalised_mark (
+  normalisation_version_id uuid NOT NULL REFERENCES normalisation_version(id),   -- INV 5
+  candidate_id   uuid NOT NULL,
+  mark_id        uuid NOT NULL REFERENCES mark(id),
+  raw            numeric(7,2) NOT NULL,
+  normalised     numeric(7,2) NOT NULL,
+  wrong          smallint NOT NULL,
+  PRIMARY KEY (normalisation_version_id, candidate_id)
+);
+
+CREATE TABLE saga (                                           -- NFR-MSG-008
+  id             uuid PRIMARY KEY,
+  type           text NOT NULL,                               -- KEY_REVISION
+  state          text NOT NULL,                               -- RESCORING | NORMALISING | AWAITING_RESULT | DONE | NEEDS_ATTENTION
+  context        jsonb NOT NULL,
+  attempts       int  NOT NULL DEFAULT 0,
+  last_error     text,
+  updated_at     timestamptz NOT NULL
+);
+```
+
+---
+
+## 9. results
+
+```sql
+-- Projections: candidate ranking inputs (dob, application id, post prefs) from application events;
+-- posts/vacancies from catalog; normalised marks from the object referenced by NormalisationComputed.marksObjectKey (hash-checked);
+-- MarkWithdrawn arrives only as part of a new NormalisationComputed version (withdrawn marks are excluded from it).
+CREATE TABLE result_candidate (
+  candidate_id   uuid PRIMARY KEY,
+  application_id uuid NOT NULL,
+  roll_no        text NOT NULL UNIQUE,
+  dob            date NOT NULL,
+  dob_hash       bytea NOT NULL,                              -- lookup key for public result check
+  display_name   text NOT NULL,
+  post_prefs     text[] NOT NULL
+);
+
+CREATE TYPE revision_status AS ENUM ('PREPARED','VERIFIED','SCHEDULED','PUBLISHED','SUPERSEDED','FAILED_VERIFICATION');
+CREATE TABLE result_revision (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  number         int  NOT NULL,                               -- 1, 2, ...
+  previous_id    uuid REFERENCES result_revision(id),
+  reason         text NOT NULL,
+  normalisation_version_id uuid NOT NULL,                     -- source version
+  key_versions   jsonb NOT NULL,
+  merit_hash     bytea NOT NULL,
+  snapshot_key   text NOT NULL,                               -- results/{exam}/rev{n}.jsonl.gz
+  publish_at     timestamptz NOT NULL,
+  status         revision_status NOT NULL,
+  verification   jsonb,                                       -- FR-RES-003 check results
+  UNIQUE (exam_id, number)                                    -- INV 7
+);
+-- Trigger: once status = 'PUBLISHED', only status -> 'SUPERSEDED' is allowed; merit rows of a revision are insert-only.
+CREATE TABLE merit_entry (
+  revision_id    uuid NOT NULL REFERENCES result_revision(id),
+  rank           int  NOT NULL,
+  candidate_id   uuid NOT NULL,
+  normalised     numeric(7,2) NOT NULL,
+  raw            numeric(7,2) NOT NULL,
+  wrong          smallint NOT NULL,
+  dob            date NOT NULL,
+  application_id uuid NOT NULL,
+  mark_id        uuid NOT NULL,                               -- INV 5 trace
+  PRIMARY KEY (revision_id, rank),
+  UNIQUE (revision_id, candidate_id)
+);
+CREATE TABLE selection (
+  revision_id    uuid NOT NULL REFERENCES result_revision(id),
+  candidate_id   uuid NOT NULL,
+  post_id        text NOT NULL,
+  department_id  text NOT NULL,
+  selection_token_hash bytea NOT NULL UNIQUE,                 -- public verify (FR-RES-011)
+  PRIMARY KEY (revision_id, candidate_id)
+);
+CREATE TABLE revision_change (
+  revision_id    uuid NOT NULL REFERENCES result_revision(id),
+  candidate_id   uuid NOT NULL,
+  before         jsonb,                                       -- {raw, normalised, rank, post}
+  after          jsonb,
+  causes         jsonb NOT NULL,                              -- [{type:'KEY', q:12, from:'B', to:'C'}, {type:'NORMALISATION', shift:'S2'}]
+  PRIMARY KEY (revision_id, candidate_id)
+);
+```
+
+---
+
+## 10. notification
+
+```sql
+CREATE TABLE contact (                                        -- projection from application events
+  candidate_id   uuid PRIMARY KEY,
+  mobile_enc     bytea NOT NULL,
+  whatsapp_capable boolean NOT NULL,
+  primary_channel text NOT NULL                               -- assigned per D-01 plan
+);
+CREATE TABLE notification (
+  id             text PRIMARY KEY,                            -- '{candidateId}:{type}:{sourceVersion}' (FR-NOT-003)
+  candidate_id   uuid NOT NULL,
+  type           text NOT NULL,                               -- CARD_READY | CARD_REISSUED | RESULT_PUBLISHED | RESULT_REVISED | ...
+  source_version text NOT NULL,
+  template_data  jsonb NOT NULL,
+  created_at     timestamptz NOT NULL
+);
+CREATE TYPE delivery_status AS ENUM ('QUEUED','SENDING','ACCEPTED','DELIVERED','PRESUMED_UNDELIVERED','REJECTED','FAILED_RETRYABLE');
+CREATE TABLE channel_delivery (
+  id             text PRIMARY KEY,                            -- '{notificationId}:{channel}' = vendor idempotency key
+  notification_id text NOT NULL REFERENCES notification(id),
+  channel        text NOT NULL CHECK (channel IN ('WHATSAPP','SMS')),
+  status         delivery_status NOT NULL,
+  vendor_msg_id  text UNIQUE,
+  attempts       int NOT NULL DEFAULT 0,
+  sending_at     timestamptz,
+  receipt_deadline timestamptz,
+  delivered_at   timestamptz,
+  UNIQUE (notification_id, channel)                           -- INV 9
+);
+CREATE TABLE delivery_receipt (
+  vendor         text NOT NULL,
+  receipt_id     text NOT NULL,
+  vendor_msg_id  text NOT NULL,
+  status         text NOT NULL,
+  reported_at    timestamptz NOT NULL,
+  received_at    timestamptz NOT NULL,
+  PRIMARY KEY (vendor, receipt_id)
+);
+
+CREATE TABLE department_delivery (
+  id             uuid PRIMARY KEY,                            -- X-Delivery-Id
+  department_id  text NOT NULL,
+  revision_number int NOT NULL,
+  body_key       text NOT NULL,                               -- signed body stored in object storage
+  status         text NOT NULL,                               -- PENDING | DELIVERED | ACKED | GAVE_UP
+  attempts       int  NOT NULL DEFAULT 0,
+  next_attempt_at timestamptz NOT NULL,
+  last_error     text,
+  UNIQUE (department_id, revision_number)
+);
+CREATE TABLE department_ack (
+  department_id  text NOT NULL,
+  revision_number int NOT NULL,
+  acked_at       timestamptz NOT NULL,
+  via            text NOT NULL,                               -- WEBHOOK | PULL
+  PRIMARY KEY (department_id, revision_number)
+);
+```
+
+---
+
+## 11. public-read
+
+Serving data lives in **Redis**; a Postgres copy (`ph_public_read`) lets it reload Redis after a cache loss without
+asking any other service.
+
+| Redis key | Value | Fed by |
+|---|---|---|
+| `card:{candidateId}` | `{status, version, queuePos?, centre, shift}` | `CardJobQueued`, `AdmitCardReady`, `AdmitCardInvalidated` |
+| `cardq:{priority}:head` | last completed `enqueue_seq` per priority | `AdmitCardReady` (queue position = own seq − head) |
+| `qr:{tokenHash}` | `{valid, version, maskedName, centre, shift}` | `AdmitCardReady`, `AdmitCardInvalidated` |
+| `res:{exam}:revs` | sorted set of revision numbers scored by `publish_at` epoch | `ResultRevisionPrepared` |
+| `res:{exam}:r{n}:{rollNo}` | `{dobHash, normalised, raw, rank, post?, changes?}` | snapshot loaded on `ResultRevisionPrepared` |
+| `sel:{tokenHash}` | `{valid, revision, post, maskedName}` | `ResultRevisionPublished` |
+
+```sql
+CREATE TABLE rm_card   (candidate_id uuid PRIMARY KEY, body jsonb NOT NULL, version int NOT NULL);
+CREATE TABLE rm_qr     (token_hash bytea PRIMARY KEY, body jsonb NOT NULL, card_version int NOT NULL);
+CREATE TABLE rm_result (exam_id text, revision int, roll_no text, body jsonb NOT NULL,
+                        PRIMARY KEY (exam_id, revision, roll_no));
+CREATE TABLE rm_revision (exam_id text, revision int, publish_at timestamptz NOT NULL,
+                          PRIMARY KEY (exam_id, revision));
+```
+
+---
+
+## 12. history
+
+```sql
+CREATE TABLE event_log (                                      -- every event from ph.events, append-only
+  event_id       uuid PRIMARY KEY,                            -- duplicates ignored
+  event_type     text NOT NULL,
+  schema_version text NOT NULL,
+  producer       text NOT NULL,
+  aggregate_type text NOT NULL,
+  aggregate_id   text NOT NULL,
+  aggregate_version bigint NOT NULL,
+  trace_id       text NOT NULL,
+  causation_id   uuid,
+  occurred_at    timestamptz NOT NULL,
+  received_seq   bigserial UNIQUE,                            -- replay cursor
+  envelope       jsonb NOT NULL
+);
+CREATE INDEX event_log_trace ON event_log (trace_id);
+CREATE INDEX event_log_type  ON event_log (event_type, received_seq);
+```
+
+---
+
+## 13. Object storage keys
+
+| Bucket | Key | Writer | Readers (read-only grant) |
+|---|---|---|---|
+| ph-application | `photos/{applicationId}/v{n}.jpg`, `signatures/{applicationId}.png`, `docs/{applicationId}/{type}/v{n}` | application | admitcard (photos, signatures) |
+| ph-cards | `cards/{candidateId}/v{version}.pdf` | admitcard | — (presigned to owner) |
+| ph-scanning | `sheets/{exam}/{shift}/{roll}/{serial}/{sha256}.png`, `quarantine/...` | scanning | evaluation reviewers via presigned URL for assigned tasks |
+| ph-allocation | `snapshots/{snapshotId}.json.gz`, `runs/{runId}.jsonl.gz` | allocation | — |
+| ph-evaluation | `normalised/{exam}/n{number}.jsonl.gz` (marks referenced by `NormalisationComputed`) | evaluation | results |
+| ph-results | `results/{exam}/rev{n}.jsonl.gz` | results | public-read (result snapshots), notification (selection lists) |
+| ph-notification | `dept/{dept}/rev{n}.json` (signed department bodies) | notification | — |
+
+Credentials per service and these grants are declared in `infra/seaweedfs/s3.json`. Bucket names come from
+`S3_BUCKET_*` variables; on AWS they carry an environment prefix (e.g. `ph-demo-cards`) because S3 names are global.
+
+## 14. Projections: what each service copies from events
+
+| Service | Copies | From events |
+|---|---|---|
+| payment | application id, candidate, waiver claim | `ApplicationSubmitted` |
+| allocation | submitted_at, district prefs, accessibility, fee settled; capacities | `ApplicationSubmitted/Corrected`, `FeePaid/FeeWaived`, `CentreShiftConfigured`, `CentreCancelled` |
+| admitcard | printable fields, photo key/version; allocation; venue | `ApplicationSubmitted/Corrected`, `CandidatePhotoChanged`, `AllocationChanged`, `CentreShiftConfigured` |
+| scanning | expected roll numbers per shift | `AllocationChanged` |
+| evaluation | sheets + responses; attendance; candidate per roll | `SheetAccepted`, `SheetFlagged`, `AttendanceRecorded`, `AllocationChanged` |
+| results | dob, application id, name, post prefs; posts; normalised marks | `ApplicationSubmitted/Corrected`, `PostConfigured`, `NormalisationComputed` (marks read from `marksObjectKey`) |
+| notification | mobile, WhatsApp flag; department endpoints | `ApplicationSubmitted/Corrected`, `DepartmentConfigured` |
+| public-read | see §11 | card, result, selection events |

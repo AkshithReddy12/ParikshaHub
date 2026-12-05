@@ -1,0 +1,71 @@
+# ParikshaHub
+
+The platform that takes a state recruitment exam from application to final selection: fees, centre allocation,
+admit cards, answer-sheet scanning, scoring, answer-key objections, result publication and notifications, built so
+that last year's failures cannot repeat.
+
+> **Status: design baseline.** The design documents are written; services are being built in the order in
+> [docs/solution.md](docs/solution.md#8-scenario-status). This README grows with each step.
+
+## Quick start
+
+Needs only a container runtime (Docker with Compose v2).
+
+```sh
+git clone https://github.com/AkshithReddy12/ParikshaHub.git
+cd ParikshaHub
+docker compose up -d --build
+```
+
+At this step the command starts the data stores and broker only:
+
+| Component | URL (local) |
+|---|---|
+| PostgreSQL (one database per service) | `localhost:5432` |
+| Redis | `localhost:6379` |
+| RabbitMQ management UI | http://localhost:15672 (`ph` / `ph_local_only`) |
+| SeaweedFS S3 API | http://localhost:8333 |
+
+_To come: tests, scenario runner, load test, scaling a worker, demo logins, live URL, video link._
+
+**Deployment.** The public demo runs on AWS: one EC2 instance with Docker Compose, Amazon RDS PostgreSQL (one
+schema and role per service) and Amazon S3, with the services bundled into a few containers. Every setting comes
+from environment variables. See [ADR-010](docs/solution.md#adr-010-deployment-one-ec2-instance-with-docker-compose-rds-and-s3)
+and [operations.md](docs/operations.md).
+
+## Stack
+
+| Layer | Choice | Why (details in the decision records) |
+|---|---|---|
+| Frontend | React + Vite | Required by the brief |
+| Backend | Node.js 22, Express, TypeScript | Required by the brief |
+| Database | PostgreSQL 17 + Drizzle ORM with SQL migrations | Required; Drizzle declares the CHECK and partial unique constraints the invariants rely on ([ADR-003](docs/solution.md#adr-003-orm-drizzle-with-sql-migrations)) |
+| Cache | Redis 8 | Required; read models, platform clock, shared rate limiter |
+| Broker and queues | RabbitMQ 4 (quorum queues) | Native retries, DLQs, priority queues, back-pressure ([ADR-001](docs/solution.md#adr-001-broker-rabbitmq-4-quorum-queues)) |
+| Object storage | SeaweedFS (S3 API) locally, Amazon S3 on AWS | Code uses only the S3 API; MinIO's free edition was archived in 2025 ([ADR-004](docs/solution.md#adr-004-object-storage-seaweedfs-s3-api)) |
+
+## Repository layout
+
+```
+apps/web/            React + Vite UI (candidate, staff, helpdesk)
+packages/platform/   Shared library: outbox/inbox, broker, clock, tracing, logging, errors
+packages/contracts/  Event and API schemas (zod), shared by producers and consumers
+services/<name>/     One folder per service; its workers are extra entrypoints of the same package
+simulators/<name>/   Payment gateway, SMS, WhatsApp, scanning hub, department endpoint
+tests/               Scenario runner, scenario tests, random-sequence (property) tests
+loadtest/            k6 result-lookup load test
+infra/               Postgres init, RabbitMQ and SeaweedFS config
+deploy/aws/          RDS schema/role init, Caddy TLS config (AWS demo deployment)
+docs/                SRS, solution, data model, OpenAPI, events, operations
+```
+
+## Documents
+
+| Document | What it covers |
+|---|---|
+| [docs/srs/ParikshaHub_SRS_v1.2.md](docs/srs/ParikshaHub_SRS_v1.2.md) ([.docx](docs/srs/ParikshaHub_SRS_v1.2.docx)) | Derived requirements, conflicts and decisions (the baseline) |
+| [docs/solution.md](docs/solution.md) | Architecture diagram, service and worker boundaries, decision records, scenario table, limitations, AI use |
+| [docs/data-model.md](docs/data-model.md) | Every service's tables and the constraints that enforce each invariant |
+| [docs/openapi.yaml](docs/openapi.yaml) | Every public, candidate, staff, hub, department and test-control endpoint |
+| [docs/events.md](docs/events.md) | Every event and queue: shapes, versions, producers, consumers, retry rules, department verification |
+| [docs/operations.md](docs/operations.md) | Deployed setup on AWS (written); admit-card release and result-day plans, monitoring, cost (to come) |
