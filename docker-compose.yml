@@ -120,6 +120,7 @@ services:
       PUBLIC_READ_URL: http://public-read:3014
       NOTIFICATION_URL: http://notification:3015
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
+      WEB_DIST: /app/web                # the demo web app (apps/web), on the API's origin
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
     ports: ["127.0.0.1:8080:8080"]   # this machine only; the demo publishes Caddy alone

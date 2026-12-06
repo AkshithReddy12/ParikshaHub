@@ -23,7 +23,8 @@ own update command.
 
 | Component | URL (local) |
 |---|---|
-| API gateway (`/api/v1/...`, `/healthz`, `/readyz`) | http://localhost:8080 |
+| Web app (sign in with a demo login below) | http://localhost:8080 |
+| API gateway (`/api/v1/...`, `/healthz`, `/readyz`) | http://localhost:8080/api/v1 |
 | PostgreSQL (one database per service) | `localhost:5432` |
 | Redis | `localhost:6379` |
 | RabbitMQ management UI | http://localhost:15672 (`ph` / `ph_local_only`) |
@@ -33,6 +34,12 @@ own update command.
 **Demo logins.** One per role, password `parikshahub-demo` (set `DEMO_PASSWORD` to change it): `demo.candidate`,
 `demo.board_admin`, `demo.controller`, `demo.finance`, `demo.subject_expert`, `demo.evaluator`, `demo.helpdesk`,
 `demo.invigilator`, `demo.department`, `demo.hub`.
+
+**Web app.** http://localhost:8080 is a small React app (`apps/web`) served by the gateway on the API's own origin.
+Sign in as any demo login to see that role's menu; candidates can also register. The admit-card check
+(http://localhost:8080/check) needs no login: paste the text of a card's QR code (`PHCARD1:…`). Each role's screens
+are being added in turn; the rest show as "coming soon". To work on it with live reload, run the stack and
+`pnpm --filter @ph/web dev` (http://localhost:5173, API calls go to :8080).
 
 ```sh
 curl -s -X POST localhost:8080/api/v1/auth/login -H 'content-type: application/json' -d '{"username":"demo.candidate","password":"parikshahub-demo"}'

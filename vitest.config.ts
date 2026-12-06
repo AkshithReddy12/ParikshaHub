@@ -23,7 +23,7 @@ class E2eByName extends BaseSequencer {
   }
 }
 
-const sources = ['{packages,services,simulators}/*/src/**', 'tests/**'];
+const sources = ['{packages,services,simulators}/*/src/**', 'apps/web/src/**', 'tests/**'];
 
 export default defineConfig({
   // Resolve workspace packages to their TypeScript source, so tests never run a stale dist/ build.

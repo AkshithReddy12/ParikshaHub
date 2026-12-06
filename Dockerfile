@@ -10,7 +10,7 @@ RUN pnpm fetch
 COPY . .
 RUN pnpm install --offline --frozen-lockfile \
  && pnpm build \
- && pnpm --filter @ph/runner deploy --prod /app
+ && pnpm --filter @ph/runner deploy --prod /app  && cp -r apps/web/dist /app/web
 
 FROM node:22-alpine
 ENV NODE_ENV=production

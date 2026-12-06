@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
@@ -519,5 +522,41 @@ describe('gateway (needs the Postgres container)', () => {
     });
     expect(res.statusCode).toBe(503);
     expect(res.json<{ error: { code: string } }>().error.code).toBe('UNAVAILABLE');
+  });
+
+  it('serves the web app on its own origin: assets, deep links to index.html, the API untouched', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ph-web-'));
+    mkdirSync(path.join(dir, 'assets'));
+    writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>web</title>');
+    writeFileSync(path.join(dir, 'assets', 'index-abc.js'), 'console.log(1)');
+    writeFileSync(path.join(dir, 'favicon.svg'), '<svg/>');
+    try {
+      const app = gateway({ WEB_DIST: dir });
+      const html = { accept: 'text/html,application/xhtml+xml' };
+      for (const url of ['/', '/login', '/check/abc', '/admin/allocation/runs/1']) {
+        const page = await inject(app, { url, headers: html });
+        expect(page.statusCode, url).toBe(200);
+        expect(page.body).toContain('<title>web</title>');
+        expect(page.headers['content-security-policy']).toMatch(/script-src 'self'/);
+        expect(page.headers['cache-control']).toBe('no-cache');
+      }
+      const asset = await inject(app, { url: '/assets/index-abc.js' });
+      expect(asset.statusCode).toBe(200);
+      expect(asset.headers['cache-control']).toMatch(/max-age=31536000.*immutable/);
+      expect((await inject(app, { url: '/favicon.svg' })).statusCode).toBe(200);
+      // Not files or pages: a missing asset, an API path, a non-GET.
+      expect((await inject(app, { url: '/assets/missing.js' })).statusCode).toBe(404);
+      // A path that tries to leave the folder is just another app route: index.html, never the file.
+      const escape = await inject(app, { url: '/..%2F..%2Fpackage.json' });
+      expect(escape.body).toContain('<title>web</title>');
+      const api = await inject(app, { url: '/api/v1/nope', headers: html });
+      expect(api.statusCode).toBe(404);
+      expect(api.json<{ error: { code: string } }>().error.code).toBe('NOT_FOUND');
+      expect((await inject(app, { method: 'POST', url: '/login' })).statusCode).toBe(404);
+      // Without WEB_DIST the gateway is the API alone.
+      expect((await inject(gateway(), { url: '/', headers: html })).statusCode).toBe(404);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

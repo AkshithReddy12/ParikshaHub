@@ -31,9 +31,20 @@ export default tseslint.config(
     },
   },
   {
-    // Platform time only (ADR-006): read the clock from @ph/platform so tests and scenarios can move it.
+    // The web app runs in the browser.
+    files: ['apps/web/src/**'],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    // Platform time only (ADR-006): read the clock from @ph/platform so tests and scenarios can move it. The web
+    // app shows the browser's time and never decides with it.
     files: ['**/*.ts'],
-    ignores: ['packages/platform/src/clock.ts', 'packages/platform/src/testing.ts', '**/*.test.ts'],
+    ignores: [
+      'packages/platform/src/clock.ts',
+      'packages/platform/src/testing.ts',
+      '**/*.test.ts',
+      'apps/web/**',
+    ],
     rules: {
       'no-restricted-syntax': [
         'error',
