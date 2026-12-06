@@ -187,7 +187,7 @@ flowchart LR
 Bundling does not weaken the boundaries: inside a bundle each service keeps its own DB role and connection pool,
 its own bucket credentials, its own queues, and its own port; services still talk only through the broker and HTTP.
 Because code uses only the S3 API and connection URLs from env, moving to RDS, S3, Amazon MQ or ElastiCache later is a
-configuration change (operations.md §7). Details, sizing and cost are in [operations.md](operations.md).
+configuration change (operations.md §8). Details, sizing and cost are in [operations.md](operations.md).
 
 ## 4. Service and worker boundaries
 
@@ -382,7 +382,7 @@ Short ADRs. Each: context → decision → consequences.
      audited. A real production deployment sets it to false.
 - **Why not RDS + S3, or ECS.** For a demo they add cost and set-up without changing what is being demonstrated.
   Because storage is S3-API-only and every connection comes from env, they remain a configuration change, not a code
-  change (operations.md §7).
+  change (operations.md §8).
 - **Consequences.** Data durability rests on the EBS volume and its snapshots; the demo has no high availability and
   cannot carry the brief's full load. The load test runs locally and the operations document extrapolates. Killing one
   worker on the demo means restarting the `workers` bundle; the per-worker kill and scale demonstrations
@@ -398,7 +398,9 @@ _TODO — updated as each scenario lands._
 | 2 | Base allocation run: capacity, accessibility first, same result twice, resumable; exceptions resolved | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks, resolution order), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly, resolution run, runs that fail or are discarded), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
 | 3 | | not started | | |
 | 4 | Card worker killed halfway: no card missing, none generated twice | done | `services/admitcard/src/admitcard.int.test.ts` (worker killed at the 15th of 30 cards, duplicate job, lost job resent by the gap checker, own card only, bad photo), `services/admitcard/src/render.test.ts` (deterministic PDF, QR token), `tests/e2e/scenario4-cards.e2e.test.ts` (whole stack) | — |
-| 5–18 | | not started | | |
+| 5–6 | | not started | | |
+| 7 | Upload breaks and resumes; batch uploaded twice: sheets = manifest, no duplicate sheet or scoring job | done | `services/scanning/src/scanning.int.test.ts` (upload cut and resumed, batch twice under the same and a new id, another image for a sheet, wrong checksums and another hub, ingest worker killed halfway, duplicate job, corrupt image quarantined), `services/scanning/src/omr.test.ts`, `tests/e2e/scenario7-scanning.e2e.test.ts` (whole stack) | — |
+| 8–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
@@ -414,6 +416,11 @@ _TODO — updated as each scenario lands._
   reissue on a photo change or reallocation yet (Scenario 5), no queue position (Scenario 6), no public QR check or
   invigilator scan: an out-of-date card is withheld (shown `SUPERSEDED`) but not yet replaced. A card whose photo is
   unreadable ends `FAILED` and waits for a new photo.
+- Scanning: sized from a 40-sheet sample, not a 9 lakh upload (operations.md §4). Recognition is simulated: the
+  simulated scanner writes the marks into the PNG, and the worker checks the image is whole and reads them; real
+  optical mark recognition, manual review of unreadable sheets (FR-SCAN-006), attendance and `MISSING_SHEET_SUSPECTED`
+  are not built. Hubs sign in like other roles (a HUB session), not with an `X-Hub-Key`, and share the gateway's
+  general rate limit, which a busy hub would exceed.
 
 ## 10. Use of AI
 

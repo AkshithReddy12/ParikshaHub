@@ -68,6 +68,13 @@ a 5-minute download link from `POST /api/v1/me/admit-card/download`. `docker com
 `docker compose up -d card-worker`: every card still ends `READY` exactly once. docs/operations.md §3 has the 30-card
 sample and what it means for 9 lakh. `tests/e2e/scenario4-cards.e2e.test.ts` runs this through the stack.
 
+**Answer-sheet upload (Scenario 7).** As `demo.hub`, `POST /api/v1/hub/sessions` opens a batch with its manifest,
+`PUT /api/v1/hub/sessions/{id}/sheets/{sheetKey}` sends each sheet image, `GET /api/v1/hub/sessions/{id}` lists what is
+still missing after a broken upload, and `POST /api/v1/hub/sessions/{id}/commit` closes the batch. `ingest-worker`
+stores each sheet's 150 answers once. `simulators/hub` makes sample batches and can cut an upload partway.
+docs/operations.md §4 has the 40-sheet sample and what it means for 9 lakh.
+`tests/e2e/scenario7-scanning.e2e.test.ts` runs this through the stack.
+
 ### Developing
 
 Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; `npm i -g pnpm` or `corepack enable`).

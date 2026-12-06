@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { loginToken } from './login.js';
 
 const BASE = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
 const PASSWORD = process.env.DEMO_PASSWORD ?? 'parikshahub-demo';
@@ -21,14 +22,7 @@ const api = (path: string, init: RequestInit = {}) =>
     headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers },
   });
 
-async function login(username: string): Promise<string> {
-  const res = await api('/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username, password: PASSWORD }),
-  });
-  expect(res.status).toBe(200);
-  return ((await res.json()) as { token: string }).token;
-}
+const login = (username: string): Promise<string> => loginToken(BASE, username, PASSWORD);
 
 describe('the running stack', () => {
   it('reports healthy', async () => {

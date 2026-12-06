@@ -115,6 +115,7 @@ services:
       CATALOG_URL: http://catalog:3005
       ALLOCATION_URL: http://allocation:3006
       ADMITCARD_URL: http://admitcard:3008
+      SCANNING_URL: http://scanning:3010
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
@@ -290,6 +291,39 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3009/readyz || exit 1"]
+
+  # Scanning hub API: upload sessions with manifests, resumable sheet uploads, commit.
+  scanning:
+    <<: *app
+    environment: &scanning-env
+      <<: *app-env
+      PH_COMPONENTS: scanning
+      PORT: 3010
+      DATABASE_URL_SCANNING: postgres://ph_scanning:ph_scanning_local_only@postgres:5432/ph_scanning
+      S3_ENDPOINT: http://objectstore:8333
+      S3_ACCESS_KEY: ph_scanning_local
+      S3_SECRET_KEY: ph_scanning_local_secret
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      objectstore-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3010/readyz || exit 1"]
+
+  # Sheet ingestion (queue scan.ingest): verify, read the answers, store them per question, SheetAccepted.
+  ingest-worker:
+    <<: *app
+    environment:
+      <<: *scanning-env
+      PH_COMPONENTS: ingest-worker
+      PORT: 3011
+    depends_on:
+      scanning: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3011/readyz || exit 1"]
 
   # Stand-in payment gateway with fault switches (PUT /api/v1/test/faults/payment). The candidate's browser opens its
   # checkout page, so it is published on this machine.

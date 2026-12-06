@@ -377,9 +377,11 @@ paths:
     post:
       tags: [Scanning hub]
       summary: Open (or reopen) an upload session for a batch, with its manifest
-      description: Same (hubId, batchId) returns the existing session and what it still needs; it never creates sheets twice.
-      security: [{ hubKey: [] }]
-      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      description: >-
+        Same (hub, batchId) returns the existing session (200) and what it still needs; it never creates sheets twice.
+        The hub comes from the signed-in HUB session. At most 5,000 sheets; each sheetKey is
+        `{examId}:{shiftId}:{rollNo}:{serial}` and sha256 is lowercase hex.
+      security: [{ session: [] }]
       requestBody:
         required: true
         content:
@@ -406,16 +408,16 @@ paths:
   /hub/sessions/{sessionId}:
     get:
       tags: [Scanning hub]
-      summary: Session status, including sheets still missing (for resume)
-      security: [{ hubKey: [] }]
+      summary: Session status, including sheets still missing (for resume); another hub's session is 404
+      security: [{ session: [] }]
       parameters: [{ name: sessionId, in: path, required: true, schema: { type: string } }]
       responses:
         '200': { description: 'OK', content: { application/json: { schema: { $ref: '#/components/schemas/UploadSession' } } } }
   /hub/sessions/{sessionId}/sheets/{sheetKey}:
     put:
       tags: [Scanning hub]
-      summary: Upload one sheet image (idempotent by sheet key and checksum)
-      security: [{ hubKey: [] }]
+      summary: Upload one sheet image (idempotent by sheet key and checksum; up to 10 MB)
+      security: [{ session: [] }]
       parameters:
         - { name: sessionId, in: path, required: true, schema: { type: string } }
         - { name: sheetKey, in: path, required: true, schema: { type: string } }
@@ -424,15 +426,15 @@ paths:
         required: true
         content: { image/png: { schema: { type: string, format: binary } } }
       responses:
-        '201': { description: 'Accepted for ingest' }
-        '200': { description: 'Already have this exact sheet (no-op)' }
-        '409': { description: 'Same sheet key, different checksum; sent to review, not overwritten' }
-        '422': { description: 'Checksum mismatch or not in manifest' }
+        '201': { description: 'New sheet, or a rescan replacing a quarantined one; queued for ingest. Body {sheetKey, status RECEIVED, sheetId}' }
+        '200': { description: 'Already have this exact sheet (no-op): status RECEIVED, ACCEPTED, QUARANTINED or DUPLICATE (in from another batch)' }
+        '409': { description: 'Same sheet key, different checksum while the sheet is RECEIVED or ACCEPTED (status CONFLICT); kept for review, never overwrites' }
+        '422': { description: 'CHECKSUM_MISMATCH (the bytes do not match X-Content-SHA256 or the manifest) or NOT_IN_MANIFEST; nothing recorded, send again' }
   /hub/sessions/{sessionId}/commit:
     post:
       tags: [Scanning hub]
-      summary: Commit a batch once every manifest entry is accepted
-      security: [{ hubKey: [] }]
+      summary: Commit a batch once no manifest entry is still waiting for its sheet (see `complete` for whether every sheet was accepted)
+      security: [{ session: [] }]
       parameters: [{ name: sessionId, in: path, required: true, schema: { type: string } }]
       responses:
         '200': { description: 'Committed (or already committed)', content: { application/json: { schema: { $ref: '#/components/schemas/UploadSession' } } } }
@@ -1467,10 +1469,27 @@ components:
         sessionId: { type: string }
         hubId: { type: string }
         batchId: { type: string }
+        examId: { type: string }
+        shiftId: { type: string }
         status: { type: string, enum: [OPEN, COMMITTED] }
         manifestCount: { type: integer }
-        acceptedCount: { type: integer }
-        quarantinedCount: { type: integer }
+        counts:
+          type: object
+          description: Manifest entries by status (EXPECTED, RECEIVED, ACCEPTED, QUARANTINED, DUPLICATE, CONFLICT)
+          additionalProperties: { type: integer }
+        acceptedCount: { type: integer, description: Entries whose sheet is ACCEPTED (a duplicate counts by the sheet it met) }
+        pendingCount: { type: integer, description: Entries whose sheet is not ingested yet }
+        quarantinedCount: { type: integer, description: Entries whose sheet is QUARANTINED (send a rescan) }
+        conflictCount: { type: integer, description: Entries that brought another image of a sheet already in (review) }
+        complete: { type: boolean, description: 'True only when every entry''s sheet is ACCEPTED; COMMITTED alone means nothing is missing' }
+        problems:
+          type: array
+          items:
+            type: object
+            properties:
+              sheetKey: { type: string }
+              problem: { type: string, enum: [QUARANTINED, CONFLICT] }
+              reason: { type: string }
         missing: { type: array, items: { type: string }, description: Sheet keys still to upload }
     AllocationRun:
       type: object

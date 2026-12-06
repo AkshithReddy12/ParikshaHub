@@ -232,20 +232,71 @@ What that means for 9 lakh cards (an estimate from the sample, not measured):
 
 Priority reissues (Scenario 5) and the queue position (Scenario 6) come later; `queuePosition` is `null` until then.
 
-## 4. Result day
+## 4. Answer-sheet upload (Scenario 7)
+
+1. A hub signs in (`demo.hub` locally) and opens a session per batch: `POST /api/v1/hub/sessions` with the batch id,
+   exam, shift and the manifest (each sheet's key `{exam}:{shift}:{roll}:{serial}` and sha256). The same batch id
+   reopens the same session; a different manifest under that id is refused (409).
+2. It uploads sheets: `PUT /api/v1/hub/sessions/{id}/sheets/{sheetKey}` with the PNG and `X-Content-SHA256`. After a
+   broken link it asks `GET /api/v1/hub/sessions/{id}` for `missing` and sends only those.
+3. `POST /api/v1/hub/sessions/{id}/commit` once nothing is missing (409 lists what still is).
+4. `ingest-worker` reads each new sheet once, stores its 150 responses and emits `SheetAccepted`. `COMMITTED` only
+   means nothing is missing: the session's `complete` is true once every entry's sheet is `ACCEPTED`, and `problems`
+   lists the sheets that keep it from that (`QUARANTINED`: send a rescan; `CONFLICT`: review). The counts in
+   `BatchCommitted` are a snapshot at commit; the session view is the live answer.
+
+What is safe to repeat: a resend of a sheet, of a whole batch, or a batch under a new id creates no new sheet and no
+new ingest job (the unique key `(exam, shift, roll, serial)` decides). A different image for a sheet already in is
+kept as a `sheet_conflict` with a `SheetFlagged` event, never written over the first. A corrupt image is quarantined
+with a `SheetQuarantined` event naming the hub and batch; the rest of the batch carries on. A rescan of a quarantined
+sheet (in any batch) replaces it: the old scan moves to `sheet_scan_history`, the sheet is ingested once more, and
+the earlier batch becomes complete when the rescan is accepted. A sheet whose
+recognition data is missing is accepted but marked `readable = false` (manual review comes later). A killed
+`ingest-worker` loses nothing: a job commits its responses, state and event together before the ack, and a
+redelivery of a finished sheet does nothing. Try it: `docker compose kill ingest-worker` during an upload, then
+`docker compose up -d ingest-worker`.
+
+The simulated hub (`simulators/hub`) draws sample sheets with known answers and can cut an upload partway. The scanner's
+recognition result travels in the PNG (a `ph-omr` text chunk); optical mark recognition itself is out of scope.
+
+**Sizing from a 40-sheet sample (not a 9 lakh run).** `services/scanning/src/scanning.int.test.ts` uploads a batch of 40
+sheets through the API (cut after 15, then resumed), sends it twice, and ingests it with one worker (prefetch 8)
+that is killed at the 15th sheet and replaced. Real Postgres, RabbitMQ and SeaweedFS on a laptop (3 runs):
+
+| Measured | Value |
+|---|---|
+| Sheet image (simulated 150 dpi grayscale scan) | 252 KiB |
+| Upload through the API, one hub connection, one sheet at a time | about 16 sheets/s (2.5 s for 40, including the cut) |
+| Ingest, one worker, including the kill and the hand-over | 36 to 49 sheets/s (0.8 to 1.1 s for 40) |
+| Heap growth over the batch | at most 8 MiB |
+| Peak RSS of the whole test process | 140 to 170 MiB |
+
+What that means for 9 lakh sheets (an estimate from the sample, not measured):
+
+- **Ingest.** One worker at 36 to 49 sheets/s takes 5 to 7 hours; two take about half that if Postgres keeps up (an
+  assumption). Memory is flat per worker: each in-flight sheet holds one image (prefetch 8 is about 2 MB).
+- **Upload.** One hub connection at 16 sheets/s would need about 16 hours for 9 lakh sheets; the load is spread over
+  many hubs, each sending its own batches in parallel. The gateway's general limit (`RATE_LIMIT_PER_MINUTE`, 600 a
+  minute per address) is below one hub's 960 a minute, so hubs need their own higher limit before real use.
+- **Storage.** About 216 GiB of images in the object store at the sample's size.
+- **Database.** One row per question (FR-SCAN-009) is 13.5 crore `sheet_response` rows for 9 lakh sheets, roughly
+  10 to 15 GB with the primary key. This is the table to watch; partitioning it by exam and shift is the next step if
+  it grows past one exam.
+
+## 5. Result day
 
 _TODO (after Scenario 12/13 and the load test): read-model capacity, measured lookups per second and where it
 struggles, notification drain time with WhatsApp + SMS, what scales, what breaks first._
 
-## 5. Keeping marks and money correct
+## 6. Keeping marks and money correct
 
 _TODO: outbox/inbox, constraints, reconciliation jobs and the invariant checker, with how each is monitored._
 
-## 6. Monitoring and alerts
+## 7. Monitoring and alerts
 
 _TODO: metrics and alert thresholds from NFR-OPS-003/004._
 
-## 7. Production shape (beyond the demo)
+## 8. Production shape (beyond the demo)
 
 _TODO: managed data services (RDS with synchronous standby for RPO 0, Amazon S3, Amazon MQ cluster, ElastiCache with
 replicas) via env changes only, ECS services per component with autoscaling on queue depth, CloudFront in front of

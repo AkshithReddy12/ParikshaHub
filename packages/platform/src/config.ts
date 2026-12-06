@@ -71,6 +71,7 @@ export const LOCAL_DEFAULT_SECRETS: ReadonlySet<string> = new Set([
   'ph_application_local_secret',
   'ph_allocation_local_secret',
   'ph_admitcard_local_secret',
+  'ph_scanning_local_secret',
   'local-card-qr-secret-not-for-production',
   'parikshahub-demo',
 ]);
