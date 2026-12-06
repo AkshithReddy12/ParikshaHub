@@ -410,7 +410,8 @@ _TODO — updated as each scenario lands._
 ## 9. Known bugs and limitations
 
 - Web app (`apps/web`): a demo front end, built role by role. This version has sign-in, registration, role menus,
-  the public QR check (paste the code's text; no camera scanning) the candidate's screens and the board administrator's. Other roles' screens
+  the public QR check (paste the code's text; no camera scanning) the candidate's, the board administrator's and the exam controller's allocation, admit-card and notification screens.
+  Other roles' screens
   follow; until then they show as "coming soon". The candidate API has no list of districts or posts, so the
   application form offers the demo exam's (D01 to D30, P01 to P05) from `apps/web/src/demo.ts`; a real exam would
   serve them from the catalog. The catalog API has no list of exams either, so the exam setup screens work on the

@@ -4,9 +4,10 @@ import { BaseSequencer, type TestSpecification } from 'vitest/node';
 /**
  * e2e scenarios build on each other (candidates pay, then get seats, then cards): run them one by one, by name, except
  * that the files listed in LATER run after the others, in that order (Scenario 3 cancels a centre whose cards Scenario 4
- * drew; the board administrator's browser test changes the catalog after everything else).
+ * drew; the controller's browser test follows a candidate Scenario 3 moved; the board administrator's changes the
+ * catalog after everything else).
  */
-const LATER = ['scenario3-', 'web-admin'];
+const LATER = ['scenario3-', 'web-controller', 'web-admin'];
 const later = (f: TestSpecification) => {
   const name = f.moduleId.split(/[\\/]/).at(-1)!;
   return LATER.findIndex((prefix) => name.startsWith(prefix));

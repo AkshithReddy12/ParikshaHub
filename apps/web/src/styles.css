@@ -314,3 +314,9 @@ label.check {
 .table input[type='number'] {
   width: 6rem;
 }
+
+.hash {
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
