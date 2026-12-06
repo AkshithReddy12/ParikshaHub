@@ -88,7 +88,6 @@ function PhotoChangeCard({ app }: { app: MyApplication }) {
   const [error, setError] = useState<unknown>(null);
   const [done, setDone] = useState<PhotoChange | null>(null);
   const cutoff = app.deadlines.photoCutoffAt;
-  const closed = cutoff !== null && Date.parse(cutoff) <= Date.now();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -121,29 +120,25 @@ function PhotoChangeCard({ app }: { app: MyApplication }) {
       <p className="muted">
         Current photo: version {app.photoVersion}.{' '}
         {cutoff
-          ? `Changes close at ${when(cutoff)}, before your exam shift.`
+          ? `Changes close at ${when(cutoff)}, before your exam shift; the exam's own clock decides, so a late change is refused with the reason.`
           : 'Changes are open until a cutoff before your exam shift, once you have a seat.'}
       </p>
-      {closed ? (
-        <p>Photo changes are closed.</p>
-      ) : (
-        <form className="form" onSubmit={(e) => void submit(e)}>
-          <label>
-            New photo (JPEG or PNG, up to 2 MB)
-            <input
-              type="file"
-              name="newPhoto"
-              accept="image/jpeg,image/png"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-              required
-            />
-          </label>
-          <ErrorText error={error} />
-          <button type="submit" disabled={busy || !file}>
-            {busy ? 'Uploading…' : 'Change photo'}
-          </button>
-        </form>
-      )}
+      <form className="form" onSubmit={(e) => void submit(e)}>
+        <label>
+          New photo (JPEG or PNG, up to 2 MB)
+          <input
+            type="file"
+            name="newPhoto"
+            accept="image/jpeg,image/png"
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            required
+          />
+        </label>
+        <ErrorText error={error} />
+        <button type="submit" disabled={busy || !file}>
+          {busy ? 'Uploading…' : 'Change photo'}
+        </button>
+      </form>
       {done && (
         <p className="notice" role="status">
           {done.changed

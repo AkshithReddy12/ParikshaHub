@@ -295,7 +295,15 @@ export function buildGateway(deps: GatewayDeps): Express {
       }
 
       // -------------------------------------------------------------- Web app (apps/web)
-      if (config.WEB_DIST) serveWebApp(app, config.WEB_DIST, config.WEB_CONNECT_SRC);
+      if (config.WEB_DIST) {
+        // Without the object store's origin the page's CSP blocks the browser's direct uploads, and the person only
+        // sees "could not be uploaded"; say so at start-up instead.
+        if (config.WEB_CONNECT_SRC.length === 0)
+          logger.warn(
+            'WEB_DIST is set but WEB_CONNECT_SRC is empty: browser uploads to the object store will be blocked by the CSP',
+          );
+        serveWebApp(app, config.WEB_DIST, config.WEB_CONNECT_SRC);
+      }
     },
   );
 }

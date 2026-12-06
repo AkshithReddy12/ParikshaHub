@@ -88,6 +88,12 @@ Start-up validates every variable with zod and refuses to start on a missing or 
 Presigned URLs are signed for `S3_PUBLIC_ENDPOINT`. Caddy forwards `files.<host>` to SeaweedFS with the original
 `Host` header, so the signature SeaweedFS checks matches the one the browser was given.
 
+The web app uploads photos and documents from the browser straight to those presigned URLs, so two things must
+hold: the page's CSP allows the object store's origin (`WEB_CONNECT_SRC`; the gateway logs a warning at start-up
+when `WEB_DIST` is set and it is empty), and the object store answers cross-origin requests from the app's origin.
+SeaweedFS allows any origin by default, which the local stack and the demo rely on. An S3 bucket in production needs
+an explicit CORS rule: allow `PUT` with the `Content-Type` header from the app's origin only.
+
 ### 1.4 Health
 
 - `GET /healthz` on every component: the process is up.

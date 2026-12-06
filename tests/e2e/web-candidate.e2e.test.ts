@@ -29,12 +29,14 @@ const nav = (page: Page, label: string) =>
     .getByRole('link', { name: label, exact: true })
     .click();
 
-const watchErrors = (page: Page) => {
+const watchErrors = (page: Page, expected: number[] = []) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => {
-    // A 404 for an application not yet made is expected; anything else is a fault.
-    if (m.type() === 'error' && !/status of 404/.test(m.text())) errors.push(m.text());
+    // A 404 for an application not yet made is expected, and so are the refusals a test stages; anything else is a
+    // fault.
+    const status = /status of (\d{3})/.exec(m.text())?.[1];
+    if (m.type() === 'error' && ![404, ...expected].includes(Number(status))) errors.push(m.text());
   });
   return errors;
 };
@@ -49,7 +51,8 @@ describe('web app: candidate screens', () => {
 
   it('applies with uploads, pays the fee through the gateway, and changes the photo', async () => {
     const page = await browser.newPage();
-    const errors = watchErrors(page);
+    // The 403 is the object store's staged refusal, the 423 the staged photo cutoff.
+    const errors = watchErrors(page, [403, 423]);
     const username = `webcand${randomBytes(4).toString('hex')}`;
     await page.goto(`${BASE}/register`);
     await page.getByLabel('Username').fill(username);
@@ -80,6 +83,21 @@ describe('web app: candidate screens', () => {
       'input[name=doc-PHOTO_ID]',
       file('id.pdf', 'application/pdf', pdf('id')),
     );
+    // The object store refuses the first file (as an expired or tampered presigned URL would): the page says which
+    // file, and submitting again asks for the same slot, gets a fresh URL and carries on.
+    let refused = 0;
+    await page.route('http://localhost:8333/**', async (route) => {
+      if (route.request().method() !== 'PUT' || refused > 0) return route.continue();
+      refused += 1;
+      await route.fulfill({
+        status: 403,
+        headers: { 'access-control-allow-origin': '*' },
+        body: '',
+      });
+    });
+    await page.getByRole('button', { name: 'Submit application' }).click();
+    expect(await page.getByRole('alert').innerText()).toBe('photo.png could not be uploaded');
+    expect(refused).toBe(1);
     await page.getByRole('button', { name: 'Submit application' }).click();
     await page.getByRole('heading', { name: 'Your application' }).waitFor({ timeout: 30_000 });
     expect(await page.getByTestId('roll-no').innerText()).toMatch(/^R\d{8}$/);
@@ -97,8 +115,30 @@ describe('web app: candidate screens', () => {
     await page.getByText(/Payment received/).waitFor({ timeout: 30_000 });
     await page.getByText('Paid', { exact: true }).waitFor({ timeout: 30_000 });
 
-    // 3. Change the photo (no seat yet, so no cutoff and no card to redraw).
+    // 3. Change the photo (no seat yet, so no cutoff and no card to redraw). First the screen shows the server's
+    // refusal when the cutoff has passed (the exam's clock decides, not the browser's), then the real change.
     await nav(page, 'Application');
+    await page.route(
+      '**/api/v1/me/application/photo',
+      (route) =>
+        route.fulfill({
+          status: 423,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: {
+              code: 'PHOTO_CUTOFF_PASSED',
+              message: 'Photo changes closed at 2027-03-14T03:30:00.000Z, before your exam shift',
+            },
+          }),
+        }),
+      { times: 1 },
+    );
+    await page.setInputFiles(
+      'input[name=newPhoto]',
+      file('late.png', 'image/png', png('late photo')),
+    );
+    await page.getByRole('button', { name: 'Change photo' }).click();
+    expect(await page.getByRole('alert').innerText()).toMatch(/^Photo changes closed at /);
     await page.setInputFiles(
       'input[name=newPhoto]',
       file('new.png', 'image/png', png('new photo')),
