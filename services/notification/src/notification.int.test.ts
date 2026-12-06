@@ -31,7 +31,12 @@ describe('notification: one notice per allocation version (needs the Postgres co
   const changed = (
     candidateId: string,
     allocationVersion: number,
-    extra: { active?: boolean; centreShiftId?: string | null; reason?: string } = {},
+    extra: {
+      active?: boolean;
+      centreShiftId?: string | null;
+      reason?: string;
+      examId?: string;
+    } = {},
   ) =>
     database.db.transaction((tx) =>
       handle(
@@ -82,7 +87,7 @@ describe('notification: one notice per allocation version (needs the Postgres co
     expect(res.json()).toEqual({
       items: [
         {
-          id: `${candidateId}:AllocationChanged:2`,
+          id: `EXAM-N:${candidateId}:AllocationChanged:2`,
           type: 'SEAT_CHANGED',
           sourceVersion: '2',
           channel: 'LOG',
@@ -110,6 +115,22 @@ describe('notification: one notice per allocation version (needs the Postgres co
       ['SEAT_WITHDRAWN', '2'],
       ['SEAT_CHANGED', '3'],
     ]);
+  });
+
+  it("keeps a candidate's exams apart, and skips a version older than one already told", async () => {
+    const candidateId = randomUUID();
+    await changed(candidateId, 2);
+    await changed(candidateId, 2, { examId: 'EXAM-OTHER', centreShiftId: 'C7:S2' });
+    await changed(candidateId, 4);
+    await changed(candidateId, 3); // late: version 4 was already told
+    const items = (await list(candidateId)).json<{ items: { id: string }[] }>().items;
+    expect(items.map((i) => i.id).sort()).toEqual(
+      [
+        `EXAM-N:${candidateId}:AllocationChanged:2`,
+        `EXAM-OTHER:${candidateId}:AllocationChanged:2`,
+        `EXAM-N:${candidateId}:AllocationChanged:4`,
+      ].sort(),
+    );
   });
 
   it('is for the controller and board admins only, and refuses a bad event', async () => {

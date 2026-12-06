@@ -162,6 +162,11 @@ export const project =
       case 'CentreCancelled': {
         // FR-ALLOC-008: no new seats in the shifts, and a relocation run for the candidates seated there.
         const c = parse(centreCancelled, envelope.type, envelope.payload);
+        // The exam's run lock before the shifts are marked (queueRelocation takes it again): an approval checking for
+        // cancelled seats waits for this transaction, or this waits for the approval (see approveRun).
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`allocation-runs:${c.examId}`}))`,
+        );
         const known = await tx
           .update(seatCounter)
           .set({ status: 'CANCELLED' })

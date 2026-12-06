@@ -13,7 +13,7 @@ import { Outbox, outbox, type Envelope } from '@ph/platform/events';
 import { closeInjected, createTestDatabase, inject, type TestDatabase } from '@ph/platform/testing';
 import { and, eq } from 'drizzle-orm';
 import type { Express } from 'express';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { approveRun, buildAllocation, discardRun, requestRun } from './app.js';
 import { insertCandidates, insertCapacity, type LoadCandidate } from './load.js';
 import { project } from './projections.js';
@@ -105,9 +105,10 @@ interface Env {
 }
 const envs: Env[] = [];
 
+/** A database of its own, closed and dropped by `dropEnvs` (so a file of many tests holds few connections). */
 async function freshEnv(): Promise<Env> {
   const testDb = await createTestDatabase();
-  const database = createDatabase({ url: testDb.url, tables, maxConnections: 6 });
+  const database = createDatabase({ url: testDb.url, tables, maxConnections: 4 });
   await runPlatformMigrations(database);
   await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
   await insertCapacity(database.pool, capacity);
@@ -117,12 +118,14 @@ async function freshEnv(): Promise<Env> {
   return env;
 }
 
-afterAll(async () => {
-  for (const env of envs) {
+async function dropEnvs(): Promise<void> {
+  for (const env of envs.splice(0)) {
     await env.database.close();
     await env.testDb.drop();
   }
-});
+}
+
+afterAll(dropEnvs);
 
 const workerDeps = (env: Env, extra: Partial<WorkerDeps> = {}): WorkerDeps => ({
   database: env.database,
@@ -443,6 +446,8 @@ describe('Scenario 3: a centre-shift cancelled after the base run (sample: 30 mo
 });
 
 describe('Scenario 3: discarding, asking again, and runs that cannot be approved', () => {
+  afterEach(dropEnvs);
+
   it('a discarded relocation run gives the cancelled seats back; the controller asks for a new one', async () => {
     const env = await freshEnv();
     await baseRun(env);
@@ -523,5 +528,146 @@ describe('Scenario 3: discarding, asking again, and runs that cannot be approved
       [CANCELLED],
     );
     expect(there).toEqual([]);
+  }, 60_000);
+});
+
+describe('Scenario 3: cancellations racing approvals, and one after another', () => {
+  afterEach(dropEnvs);
+
+  /** Waits until a session of this database waits on an advisory lock (the exam's run lock). */
+  const lockWaiter = async (env: Env) => {
+    for (let i = 0; i < 100; i++) {
+      const { rows: waiting } = await env.database.pool.query<{ n: string }>(
+        `SELECT count(*) AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`,
+      );
+      if (Number(waiting[0]!.n) > 0) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error('nobody waited for the exam run lock');
+  };
+  const gate = () => {
+    let open!: () => void;
+    let reached!: () => void;
+    const opened = new Promise<void>((r) => (open = r));
+    const arrived = new Promise<void>((r) => (reached = r));
+    return { open, reached, opened, arrived };
+  };
+  const deltaRuns = (env: Env) =>
+    env.database.db
+      .select()
+      .from(allocationRun)
+      .where(and(eq(allocationRun.examId, EXAM), eq(allocationRun.type, 'DELTA')));
+
+  it('a cancellation committing first: the approval waits for it and refuses the seats it took away', async () => {
+    const env = await freshEnv();
+    const base = await baseRun(env, false);
+    const g = gate();
+    const cancelling = env.database.db.transaction(async (tx) => {
+      await project({ outbox: out, clock })(cancelled() as unknown as Envelope, {
+        tx,
+        attempt: 1,
+        gap: false,
+      });
+      g.reached();
+      await g.opened;
+    });
+    await g.arrived;
+    const approving = approve(env, base.id).catch((err: unknown) => err);
+    await lockWaiter(env);
+    g.open();
+    await cancelling;
+    const refused = await approving;
+    expect(refused).toBeInstanceOf(HttpError);
+    expect((refused as HttpError).code).toBe('CENTRE_CANCELLED');
+    expect((await getRun(env, base.id)).status).toBe('COMPUTED');
+  }, 60_000);
+
+  it('an approval committing first: the cancellation waits for it and its relocation run moves those seats', async () => {
+    const env = await freshEnv();
+    const base = await baseRun(env, false);
+    const g = gate();
+    const approving = env.database.db.transaction(async (tx) => {
+      await approveRun(tx, { outbox: out, clock }, base.id, 'controller');
+      g.reached();
+      await g.opened;
+    });
+    await g.arrived;
+    const cancelling = deliver(env, cancelled());
+    await lockWaiter(env);
+    g.open();
+    await approving;
+    await cancelling;
+    const runs = await deltaRuns(env);
+    expect(runs).toHaveLength(1);
+    await publishAllocations(workerDeps(env), base.id);
+    await runAllocation(workerDeps(env), runs[0]!.id);
+    expect(await getRun(env, runs[0]!.id)).toMatchObject({ status: 'COMPUTED', total: 30 });
+  }, 60_000);
+
+  it('a second cancellation while the first relocation waits for approval: both groups move once', async () => {
+    const env = await freshEnv();
+    await baseRun(env);
+    await deliver(env, cancelled());
+    const [first] = await deltaRuns(env);
+    await runAllocation(workerDeps(env), first!.id);
+    expect((await getRun(env, first!.id)).status).toBe('COMPUTED');
+    // Group B's district D2 is cancelled too, before the first run is approved.
+    await deliver(env, cancelled(['C3:S1']));
+    const second = (await deltaRuns(env)).find((r) => r.id !== first!.id)!;
+    await runAllocation(workerDeps(env), second.id);
+    // The base run seated group B's first 22 (in base order) in C3:S1, the rest in D3.
+    const inD2 = groupB
+      .slice(0, 22)
+      .map((c) => c.candidateId)
+      .sort();
+    expect(await getRun(env, second.id)).toMatchObject({ status: 'COMPUTED', total: 22 });
+    await approve(env, first!.id);
+    await approve(env, second.id);
+    await publishAllocations(workerDeps(env), first!.id);
+    await publishAllocations(workerDeps(env), second.id);
+    const { rows: moved } = await env.database.pool.query<{
+      candidate_id: string;
+      run_id: string;
+      n: string;
+    }>(
+      `SELECT candidate_id, min(run_id::text) AS run_id, count(*) AS n FROM allocation
+        WHERE run_id = ANY($1::uuid[]) GROUP BY candidate_id`,
+      [[first!.id, second.id]],
+    );
+    expect(moved).toHaveLength(52);
+    expect(moved.every((m) => m.n === '1')).toBe(true);
+    const byRun = (id: string) =>
+      moved
+        .filter((m) => m.run_id === id)
+        .map((m) => m.candidate_id)
+        .sort();
+    expect(byRun(first!.id)).toEqual(groupA.map((c) => c.candidateId).sort());
+    expect(byRun(second.id)).toEqual(inD2);
+    // Nobody is left in a cancelled shift, and every counter matches.
+    const { rows: left } = await env.database.pool.query(
+      `SELECT 1 FROM allocation a JOIN seat_counter s USING (centre_shift_id)
+        WHERE a.active AND s.status = 'CANCELLED'`,
+    );
+    expect(left).toEqual([]);
+    expect(await countersWrong(env)).toEqual([]);
+
+    // A cancellation with nobody left to move: its run is finalised by itself and holds up nothing.
+    await deliver(env, cancelled());
+    const empty = (await deltaRuns(env)).find((r) => r.id !== first!.id && r.id !== second.id)!;
+    await runAllocation(workerDeps(env), empty.id);
+    expect(await getRun(env, empty.id)).toMatchObject({
+      status: 'FINALISED',
+      total: 0,
+      approvedBy: 'system:nothing-to-move',
+    });
+    const resolution = await env.database.db.transaction((tx) =>
+      requestRun(
+        tx,
+        { outbox: out, clock },
+        { examId: EXAM, requestedBy: 'test', resolveExceptions: true },
+      ),
+    );
+    expect(resolution.status).toBe('QUEUED');
   }, 60_000);
 });

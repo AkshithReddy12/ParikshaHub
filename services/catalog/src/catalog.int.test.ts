@@ -306,10 +306,17 @@ describe('catalog (needs the Postgres container)', () => {
       expect.objectContaining({ shiftId: 'S2', status: 'CANCELLED' }),
     );
 
+    // A cancellation in the future is refused: it takes effect when it is made.
+    const future = await cancel('C0202', {
+      reason: 'Flood',
+      effectiveAt: '2027-02-11T09:00:00+05:30',
+    });
+    expect(future.statusCode).toBe(422);
+
     // The whole centre: the remaining shifts, in one event.
     const all = await cancel('C0202', {
       reason: 'Flood',
-      effectiveAt: '2027-02-11T09:00:00+05:30',
+      effectiveAt: '2026-12-05T09:00:00+05:30',
     });
     expect(all.json()).toEqual({
       centreCode: 'C0202',
@@ -319,7 +326,7 @@ describe('catalog (needs the Postgres container)', () => {
     expect((await events('CentreCancelled')).map((e) => e.payload)).toContainEqual(
       expect.objectContaining({
         centreShiftIds: ['C0202:S1', 'C0202:S3'],
-        effectiveAt: '2027-02-11T09:00:00+05:30',
+        effectiveAt: '2026-12-05T09:00:00+05:30',
       }),
     );
     const audit = await database.db

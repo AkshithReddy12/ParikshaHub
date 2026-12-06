@@ -173,12 +173,15 @@ scale` (about 71 s). On the stack, load 9 lakh candidates with
 
 1. A board administrator cancels the centre, or some of its shifts:
    `POST /api/v1/admin/centres/{centreCode}/cancel {"shiftIds":["S2"],"reason":"…"}` (omit `shiftIds` for every
-   shift). The answer lists the shifts it `cancelled` and those `alreadyCancelled`; a repeat cancels and emits nothing.
+   shift). Cancel when it takes effect: `effectiveAt` may record an earlier time, never a later one (422). The answer lists the shifts it `cancelled` and those `alreadyCancelled`; a repeat cancels and emits nothing.
    A shift whose start time has passed is refused (`409 SHIFT_STARTED`).
 2. Allocation marks the shifts `CANCELLED` (no new seats there, ever) and queues a relocation run by itself
    (`algorithmVersion` `relocate-1`, requested by `system:CentreCancelled`). It moves only the candidates seated in
    cancelled shifts, in base order with accessibility candidates first, to the first free seat in D-16 order: the same
-   shift in the same district, other shifts there, their other preferences, then nearby districts.
+   shift in the same district, other shifts there, their other preferences, then nearby districts (by proximity
+   hops), and last any district the proximity policy does not reach, in code order, rather than leave a candidate
+   without a seat while one is free anywhere. A relocation run with nobody left to move (another run already covered
+   the cancellation) is finalised by itself (`approvedBy: system:nothing-to-move`).
 3. The controller reviews `GET /api/v1/admin/allocation/runs/{runId}/changes` (one row per moved candidate: the
    cancelled seat and the new one, or none) and the run's `summary.byStep`, then approves it as any run. A candidate
    with no free seat anywhere is withdrawn and listed in `GET /api/v1/admin/allocation/exceptions`; a later resolution
@@ -191,7 +194,14 @@ If the relocation run is discarded, the cancelled seats are given back to their 
 `POST /api/v1/admin/allocation/runs {"examId":…, "relocateCancelled":true}`. A run computed before a cancellation that
 still seats someone in the cancelled shift (a base or resolution run waiting for approval) is refused at approval
 (`409 CENTRE_CANCELLED`): discard it and run it again. A cancellation while a run is writing fails that run
-(`CONFIG_CHANGED`), as before.
+(`CONFIG_CHANGED`), as before. The approval and the cancellation take the same exam lock, so an approval racing a
+cancellation either sees the shift cancelled and is refused, or commits first and the relocation run moves its seats.
+
+Order of runs: a relocation run takes the cancelled seats away when it is computed (they come back if it is
+discarded), so a second cancellation before the first relocation run is approved moves only the second shift's
+candidates; approve both. A resolution run waiting for approval when a cancellation arrives is left alone: the
+relocation run uses only the seats it leaves free, and if it seated someone in the cancelled shift it is refused at
+approval.
 
 Measured on a laptop (Windows, Docker Desktop, the whole stack), sample size only (never 900 or 9 lakh):
 

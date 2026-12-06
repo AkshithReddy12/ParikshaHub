@@ -295,7 +295,11 @@ export async function approveRun(
   if (run.status !== 'COMPUTED' || run.verifyOf) {
     throw new HttpError(409, 'RUN_NOT_APPROVABLE', `A ${run.status} run cannot be approved`);
   }
-  // A centre-shift cancelled after the run was computed: its seats there are gone (FR-CENT-002).
+  // A centre-shift cancelled after the run was computed: its seats there are gone (FR-CENT-002). The exam's run lock
+  // first, the one CentreCancelled takes while it marks shifts cancelled and decides on a relocation run: either the
+  // cancellation committed first and the check below sees it, or this approval commits first and the relocation run
+  // the cancellation then queues finds these seats finalised and moves them.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`allocation-runs:${run.examId}`}))`);
   const [stale] = await tx
     .select({ centreShiftId: allocation.centreShiftId })
     .from(allocation)

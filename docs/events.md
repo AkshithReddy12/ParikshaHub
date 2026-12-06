@@ -223,7 +223,8 @@ service that reads it is built (Scenario 12); until then the marks are in evalua
 ### notification
 
 The notification service consumes `AllocationChanged` (built with Scenario 3): every version other than a base-run
-seat creates one notification, id `{candidateId}:AllocationChanged:{allocationVersion}` (FR-NOT-003), so a redelivered
+seat creates one notification, id `{examId}:{candidateId}:AllocationChanged:{allocationVersion}` (FR-NOT-003; a
+version older than one already notified is skipped), so a redelivered
 or replayed event never notifies twice. Until the WhatsApp and SMS adapters (Scenario 13) it goes to a log sink.
 
 | Event | v | Payload | Consumers |

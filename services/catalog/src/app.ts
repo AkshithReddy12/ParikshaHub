@@ -111,7 +111,7 @@ const cancelBody = z.object({
     .refine((ids) => new Set(ids).size === ids.length, { message: 'each shift once' })
     .optional(),
   reason: z.string().trim().min(1).max(500),
-  /** When the cancellation takes effect; now if omitted. */
+  /** When the centre became unusable (now or earlier; a future time is refused); now if omitted. */
   effectiveAt: iso.optional(),
 });
 
@@ -586,6 +586,12 @@ export function buildCatalog(deps: CatalogDeps): Express {
                 bumped!,
                 shifts.find((x) => x.id === r.shiftId)!,
               ),
+            );
+          }
+          // A cancellation takes effect when it is made; effectiveAt records when the centre became unusable.
+          if (input.effectiveAt && Date.parse(input.effectiveAt) > now.getTime()) {
+            throw unprocessable(
+              'effectiveAt must not be in the future: cancel when it takes effect',
             );
           }
           const effectiveAt = input.effectiveAt ?? now.toISOString();

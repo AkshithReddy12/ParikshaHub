@@ -945,7 +945,7 @@ paths:
               properties:
                 shiftIds: { type: array, items: { type: string }, description: Omit for all shifts }
                 reason: { type: string }
-                effectiveAt: { type: string, format: date-time, description: Default now }
+                effectiveAt: { type: string, format: date-time, description: 'When the centre became unusable: now (the default) or earlier; a future time is 422 (cancel when it takes effect)' }
       responses:
         '202':
           description: 'Cancellation recorded; delta run queued'

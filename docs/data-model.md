@@ -1095,8 +1095,9 @@ CREATE TABLE contact (                                        -- projection from
   primary_channel text NOT NULL                               -- assigned per D-01 plan
 );
 CREATE TABLE notification (                                   -- built (Scenario 3)
-  id             text PRIMARY KEY,                            -- '{candidateId}:{event}:{sourceVersion}' (FR-NOT-003),
-                                                              -- e.g. '{candidateId}:AllocationChanged:2'
+  id             text PRIMARY KEY,                            -- '{examId}:{candidateId}:{event}:{sourceVersion}'
+                                                              -- (FR-NOT-003), e.g. '{exam}:{candidate}:AllocationChanged:2';
+                                                              -- a version older than one already notified is skipped
   candidate_id   uuid NOT NULL,
   exam_id        text NOT NULL,
   type           text NOT NULL,                               -- SEAT_CHANGED | SEAT_WITHDRAWN (built);

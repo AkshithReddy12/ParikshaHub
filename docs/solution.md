@@ -414,7 +414,8 @@ _TODO — updated as each scenario lands._
   relocation run needs the controller's approval, like every run, so cards change only after that. A run computed
   before a cancellation that still seats someone in the cancelled shift is refused at approval and must be discarded
   and run again by hand; a relocation run discarded by mistake is asked for again by hand
-  (`relocateCancelled`). `effectiveAt` is recorded, not scheduled: the cancellation takes effect when it is made.
+  (`relocateCancelled`); it is not queued again automatically, since a discard may be deliberate. `effectiveAt` is
+  recorded, not scheduled: the cancellation takes effect when it is made, and a future time is refused.
   There is no un-cancel. Notifications go to a log sink (one row per candidate per allocation version); WhatsApp, SMS,
   receipts and the base-run "allocation and card ready" notice come with Scenario 13.
 - A capacity cut below seats already claimed fails the seat checks in allocation's projection and goes to the DLQ;

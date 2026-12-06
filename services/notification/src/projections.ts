@@ -1,5 +1,6 @@
 import type { Clock } from '@ph/platform';
 import { NonRetryableError, type Handler } from '@ph/platform/events';
+import { and, eq, sql } from 'drizzle-orm';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import { notification } from './schema.js';
@@ -25,7 +26,8 @@ export interface ProjectionDeps {
 
 /**
  * Creates notifications from events (FR-NOT-001). A changed seat (a relocation after a cancellation, or a seat found
- * by a resolution run) or a withdrawn one notifies the candidate once per allocation version (FR-ALLOC-010). A base
+ * by a resolution run) or a withdrawn one notifies the candidate once per exam and allocation version (FR-ALLOC-010);
+ * a version older than one already notified is skipped. A base
  * run seat is told with the admit card instead ("allocation and card ready", Scenario 13), so it creates nothing here.
  */
 export const project =
@@ -40,11 +42,24 @@ export const project =
     }
     const a = parsed.data;
     if (a.reason === 'BASE_RUN') return;
+    // A version older than one already told is out of date by the time it arrives: the candidate hears the newest.
+    const [newer] = await tx
+      .select({ id: notification.id })
+      .from(notification)
+      .where(
+        and(
+          eq(notification.candidateId, a.candidateId),
+          eq(notification.examId, a.examId),
+          sql`(${notification.templateData}->>'allocationVersion')::int > ${a.allocationVersion}`,
+        ),
+      )
+      .limit(1);
+    if (newer) return;
     const seated = a.active && !!a.centreShiftId;
     const [created] = await tx
       .insert(notification)
       .values({
-        id: `${a.candidateId}:AllocationChanged:${a.allocationVersion}`,
+        id: `${a.examId}:${a.candidateId}:AllocationChanged:${a.allocationVersion}`,
         candidateId: a.candidateId,
         examId: a.examId,
         type: seated ? 'SEAT_CHANGED' : 'SEAT_WITHDRAWN',

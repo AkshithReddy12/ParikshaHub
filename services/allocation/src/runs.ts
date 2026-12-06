@@ -735,6 +735,20 @@ async function complete(deps: WorkerDeps, runId: string): Promise<void> {
         exceptionCount: run.exceptionCount,
       },
     });
+    // A relocation run with nobody to move (its cancellation was already covered by another run) needs no review:
+    // it is finalised at once, so it never holds up a resolution run.
+    if (run.algorithmVersion === RELOCATE_VERSION && run.total === 0) {
+      const now = deps.clock.now();
+      await tx
+        .update(allocationRun)
+        .set({
+          status: 'FINALISED',
+          approvedBy: 'system:nothing-to-move',
+          finalisedAt: now,
+          publishedAt: now,
+        })
+        .where(eq(allocationRun.id, run.id));
+    }
   });
 }
 
