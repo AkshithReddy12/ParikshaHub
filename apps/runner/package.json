@@ -19,6 +19,7 @@
     "@ph/gateway": "workspace:*",
     "@ph/payment": "workspace:*",
     "@ph/platform": "workspace:*",
+    "@ph/notification": "workspace:*",
     "@ph/public-read": "workspace:*",
     "@ph/scanning": "workspace:*",
     "@ph/sim-payment-gateway": "workspace:*"

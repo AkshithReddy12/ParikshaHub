@@ -118,6 +118,7 @@ services:
       SCANNING_URL: http://scanning:3010
       EVALUATION_URL: http://evaluation:3012
       PUBLIC_READ_URL: http://public-read:3014
+      NOTIFICATION_URL: http://notification:3015
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
@@ -371,6 +372,22 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3014/readyz || exit 1"]
+
+  # Candidate notifications: one per (candidate, event, version), to a log sink until the WhatsApp/SMS adapters.
+  notification:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: notification
+      PORT: 3015
+      DATABASE_URL_NOTIFICATION: postgres://ph_notification:ph_notification_local_only@postgres:5432/ph_notification
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3015/readyz || exit 1"]
 
   # Stand-in payment gateway with fault switches (PUT /api/v1/test/faults/payment). The candidate's browser opens its
   # checkout page, so it is published on this machine.

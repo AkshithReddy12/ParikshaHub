@@ -9,6 +9,8 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 export const ALGORITHM_VERSION = 'base-1';
 /** The exception resolution run (a delta run, FR-ALLOC-009): see `resolveExceptions`. */
 export const RESOLVE_VERSION = 'resolve-1';
+/** The relocation run after a cancellation (a delta run, FR-ALLOC-008): see `relocate`. */
+export const RELOCATE_VERSION = 'relocate-1';
 
 export type SeatKind = 'GENERAL' | 'GROUND_FLOOR' | 'SCRIBE';
 export type ExceptionReason = 'NO_ACCESSIBLE_SEAT' | 'NO_SEAT_IN_RANGE';
@@ -22,6 +24,8 @@ export interface SnapshotCandidate {
   readonly prefs: readonly string[];
   readonly groundFloor: boolean;
   readonly scribe: boolean;
+  /** Relocation snapshots only: the cancelled seat the candidate is moved from. */
+  readonly from?: { readonly districtCode: string; readonly shiftId: string };
 }
 
 export interface SnapshotCentreShift {
@@ -81,6 +85,13 @@ export interface RunSummary {
   readonly byDistance?: Record<string, number>;
   /** Resolution runs: released ground-floor seats taken back for accessibility candidates. */
   readonly reclaimedGroundFloor?: number;
+  /** Relocation runs: seats by D-16 step. */
+  readonly byStep?: {
+    sameShiftSameDistrict: number;
+    otherShiftSameDistrict: number;
+    otherPreference: number;
+    nearby: number;
+  };
 }
 
 export interface AllocationResult {
@@ -264,9 +275,9 @@ export function allocate(snapshot: Snapshot): AllocationResult {
 
 /** The run's algorithm for its snapshot: the base run or the exception resolution run. */
 export function compute(snapshot: Snapshot): AllocationResult {
-  return snapshot.algorithmVersion === RESOLVE_VERSION
-    ? resolveExceptions(snapshot)
-    : allocate(snapshot);
+  if (snapshot.algorithmVersion === RESOLVE_VERSION) return resolveExceptions(snapshot);
+  if (snapshot.algorithmVersion === RELOCATE_VERSION) return relocate(snapshot);
+  return allocate(snapshot);
 }
 
 /**
@@ -445,6 +456,178 @@ export function resolveExceptions(snapshot: Snapshot): AllocationResult {
   };
 }
 
+/**
+ * The relocation run after a cancellation (FR-ALLOC-008, D-16), a delta run over the seats still free. Its candidates
+ * are exactly those whose seat was in a cancelled centre-shift, in base sort order, accessibility candidates first.
+ * Each takes the first free seat of the kind they need, searching: (1) the same shift in the district of the
+ * cancelled centre, (2) the other shifts in that district, (3) their other preferences in order, (4) districts one
+ * proximity hop away, then two, and so on, then any district the policy does not reach, in code order. Within a
+ * district, centre-code then shift order. No one else is in the snapshot, so no one else can move. Pure and
+ * deterministic like `allocate`. A candidate stays unplaced only when no district has a free seat of the kind they
+ * need. Linear in candidates times centre-shifts, which is fine for a cancellation (hundreds to a few thousand).
+ */
+export function relocate(snapshot: Snapshot): AllocationResult {
+  if (snapshot.algorithmVersion !== RELOCATE_VERSION) {
+    throw new Error(
+      `snapshot is for algorithm ${snapshot.algorithmVersion}, not ${RELOCATE_VERSION}`,
+    );
+  }
+  const shifts = [...snapshot.centreShifts].sort(compareCentreShifts);
+  const byDistrict = new Map<string, number[]>();
+  shifts.forEach((s, i) => {
+    const list = byDistrict.get(s.districtCode) ?? [];
+    list.push(i);
+    byDistrict.set(s.districtCode, list);
+  });
+  const allDistricts = [...byDistrict.keys()].sort();
+  const generalFree = Int32Array.from(shifts, (s) => s.generalSeats);
+  const gfFree = Int32Array.from(shifts, (s) => s.groundFloorSeats);
+  const scribeFree = Int32Array.from(shifts, (s) => s.scribeSlots);
+  const releasedLeft = Int32Array.from(shifts, (s) => s.releasedGroundFloor ?? 0);
+  const gfAvailable = (s: number) =>
+    gfFree[s]! > 0 || Math.min(releasedLeft[s]!, generalFree[s]!) > 0;
+  let reclaimed = 0;
+  const takeGroundFloor = (s: number): boolean => {
+    if (gfFree[s]! > 0) {
+      gfFree[s] = gfFree[s]! - 1;
+      return false;
+    }
+    releasedLeft[s] = releasedLeft[s]! - 1;
+    generalFree[s] = generalFree[s]! - 1;
+    reclaimed++;
+    return true;
+  };
+
+  /** D-16 search steps for a candidate: [district, shift filter, rank]. Rank 1–3 are the steps, 4+ the hops + 3. */
+  type Step = { district: string; shift?: string; notShift?: string; rank: number };
+  const steps = (c: SnapshotCandidate): Step[] => {
+    const from = c.from;
+    if (!from) throw new Error(`candidate ${c.candidateId} has no cancelled seat to move from`);
+    const out: Step[] = [
+      { district: from.districtCode, shift: from.shiftId, rank: 1 },
+      { district: from.districtCode, notShift: from.shiftId, rank: 2 },
+    ];
+    const seen = new Set<string>([from.districtCode]);
+    for (const p of c.prefs) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push({ district: p, rank: 3 });
+    }
+    let level = [from.districtCode, ...c.prefs.filter((p) => p !== from.districtCode)];
+    let distance = 1;
+    for (;;) {
+      const next: string[] = [];
+      for (const code of level) {
+        for (const near of snapshot.proximity[code] ?? []) {
+          if (seen.has(near)) continue;
+          seen.add(near);
+          next.push(near);
+        }
+      }
+      if (next.length === 0) break;
+      for (const d of next) out.push({ district: d, rank: 3 + distance });
+      level = next;
+      distance++;
+    }
+    for (const d of allDistricts) if (!seen.has(d)) out.push({ district: d, rank: 3 + distance });
+    return out;
+  };
+  const find = (c: SnapshotCandidate, fits: (s: number) => boolean) => {
+    for (const step of steps(c)) {
+      for (const s of byDistrict.get(step.district) ?? []) {
+        const id = shifts[s]!.shiftId;
+        if (step.shift !== undefined && id !== step.shift) continue;
+        if (step.notShift !== undefined && id === step.notShift) continue;
+        if (fits(s)) return { s, rank: step.rank };
+      }
+    }
+    return undefined;
+  };
+
+  const sorted = [...snapshot.candidates].sort(compareCandidates);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i - 1]!.candidateId === sorted[i]!.candidateId) {
+      throw new Error(`candidate ${sorted[i]!.candidateId} appears twice in the snapshot`);
+    }
+  }
+  const accessible = sorted.filter((c) => c.groundFloor || c.scribe);
+  const general = sorted.filter((c) => !(c.groundFloor || c.scribe));
+  const placements: Placement[] = [];
+  for (const c of accessible) {
+    const hit = find(c, (s) => gfAvailable(s) && (!c.scribe || scribeFree[s]! > 0));
+    if (!hit) {
+      placements.push({
+        candidateId: c.candidateId,
+        centreShiftId: null,
+        seatKind: null,
+        reason: 'NO_ACCESSIBLE_SEAT',
+        rank: 0,
+      });
+      continue;
+    }
+    if (c.scribe) scribeFree[hit.s] = scribeFree[hit.s]! - 1;
+    const fromReleased = takeGroundFloor(hit.s);
+    placements.push({
+      candidateId: c.candidateId,
+      centreShiftId: shifts[hit.s]!.id,
+      seatKind: c.scribe ? 'SCRIBE' : 'GROUND_FLOOR',
+      reason: null,
+      rank: hit.rank,
+      ...(fromReleased ? { fromReleased } : {}),
+    });
+  }
+  const pass1Count = placements.length;
+  for (const c of general) {
+    const hit = find(c, (s) => generalFree[s]! > 0);
+    if (!hit) {
+      placements.push({
+        candidateId: c.candidateId,
+        centreShiftId: null,
+        seatKind: null,
+        reason: 'NO_SEAT_IN_RANGE',
+        rank: 0,
+      });
+      continue;
+    }
+    generalFree[hit.s] = generalFree[hit.s]! - 1;
+    placements.push({
+      candidateId: c.candidateId,
+      centreShiftId: shifts[hit.s]!.id,
+      seatKind: 'GENERAL',
+      reason: null,
+      rank: hit.rank,
+    });
+  }
+
+  const byStep = {
+    sameShiftSameDistrict: 0,
+    otherShiftSameDistrict: 0,
+    otherPreference: 0,
+    nearby: 0,
+  };
+  const byDistance: Record<string, number> = {};
+  for (const p of placements) {
+    if (p.rank === 1) byStep.sameShiftSameDistrict++;
+    else if (p.rank === 2) byStep.otherShiftSameDistrict++;
+    else if (p.rank === 3) byStep.otherPreference++;
+    else if (p.rank >= 4) {
+      byStep.nearby++;
+      byDistance[p.rank - 3] = (byDistance[p.rank - 3] ?? 0) + 1;
+    }
+  }
+  return {
+    placements,
+    pass1Count,
+    resultHash: hashPlacements(placements, RELOCATE_VERSION),
+    summary: {
+      ...summarise(snapshot, placements, accessible.length, 0),
+      byStep,
+      byDistance,
+      reclaimedGroundFloor: reclaimed,
+    },
+  };
+}
+
 export function hashPlacements(
   placements: readonly Placement[],
   algorithmVersion = ALGORITHM_VERSION,
@@ -543,7 +726,16 @@ export function encodeSnapshot(snapshot: Snapshot): { gzipped: Buffer; hash: Buf
   let batch = `${header}
 `;
   for (const c of [...snapshot.candidates].sort(compareCandidates)) {
-    batch += `${JSON.stringify([c.candidateId, c.applicationId, c.submittedAt, c.prefs, c.groundFloor ? 1 : 0, c.scribe ? 1 : 0])}
+    const line: unknown[] = [
+      c.candidateId,
+      c.applicationId,
+      c.submittedAt,
+      c.prefs,
+      c.groundFloor ? 1 : 0,
+      c.scribe ? 1 : 0,
+    ];
+    if (c.from) line.push(c.from.districtCode, c.from.shiftId);
+    batch += `${JSON.stringify(line)}
 `;
     if (batch.length > 1 << 20) {
       flush(batch);
@@ -555,7 +747,7 @@ export function encodeSnapshot(snapshot: Snapshot): { gzipped: Buffer; hash: Buf
 }
 
 type HeaderShift = [string, string, string, string, number, number, number, number?];
-type CandidateLine = [string, string, number, string[], number, number];
+type CandidateLine = [string, string, number, string[], number, number, string?, string?];
 
 /** Reads a snapshot written by `encodeSnapshot`; refuses bytes whose sha256 is not `expectedHash`. */
 export function decodeSnapshot(gzipped: Buffer, expectedHash: Buffer): Snapshot {
@@ -582,9 +774,16 @@ export function decodeSnapshot(gzipped: Buffer, expectedHash: Buffer): Snapshot 
   let start = firstBreak + 1;
   while (start < bytes.length) {
     const end = lineEnd(start);
-    const [candidateId, applicationId, submittedAt, prefs, groundFloor, scribe] = JSON.parse(
-      bytes.toString('utf8', start, end),
-    ) as CandidateLine;
+    const [
+      candidateId,
+      applicationId,
+      submittedAt,
+      prefs,
+      groundFloor,
+      scribe,
+      fromDistrict,
+      fromShift,
+    ] = JSON.parse(bytes.toString('utf8', start, end)) as CandidateLine;
     candidates.push({
       candidateId,
       applicationId,
@@ -592,6 +791,9 @@ export function decodeSnapshot(gzipped: Buffer, expectedHash: Buffer): Snapshot 
       prefs: internPrefs(prefsCache, prefs),
       groundFloor: groundFloor === 1,
       scribe: scribe === 1,
+      ...(fromDistrict !== undefined && fromShift !== undefined
+        ? { from: { districtCode: fromDistrict, shiftId: fromShift } }
+        : {}),
     });
     start = end + 1;
   }

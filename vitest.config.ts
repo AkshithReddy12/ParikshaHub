@@ -1,14 +1,24 @@
 import { defineConfig } from 'vitest/config';
 import { BaseSequencer, type TestSpecification } from 'vitest/node';
 
-/** e2e scenarios build on each other (candidates pay, then get seats, then cards): run them one by one, by name. */
+/**
+ * e2e scenarios build on each other (candidates pay, then get seats, then cards): run them one by one, by name, except
+ * that a scenario listed in LATER runs after the others (Scenario 3 cancels a centre whose cards Scenario 4 drew).
+ */
+const LATER = ['scenario3-'];
+const later = (f: TestSpecification) => {
+  const name = f.moduleId.split(/[\\/]/).at(-1)!;
+  return LATER.findIndex((prefix) => name.startsWith(prefix));
+};
 class E2eByName extends BaseSequencer {
   override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
     const sorted = await super.sort(files);
     const e2e = (f: TestSpecification) => f.project.name === 'e2e';
     return [
       ...sorted.filter((f) => !e2e(f)),
-      ...sorted.filter(e2e).sort((a, b) => a.moduleId.localeCompare(b.moduleId)),
+      ...sorted
+        .filter(e2e)
+        .sort((a, b) => later(a) - later(b) || a.moduleId.localeCompare(b.moduleId)),
     ];
   }
 }

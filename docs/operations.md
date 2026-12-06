@@ -76,6 +76,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `EXAM_FEE_PAISE` / `FEE_WAIVER_CATEGORIES` | `50000` / `SC,ST` | same |
 | `ORDER_TTL_MINUTES` / `STATUS_CHECK_AFTER_SECONDS` / `LATE_CHECK_AFTER_MINUTES` | `30` / `120` / `120` (platform clock) | same |
 | `SEED_DEMO_CATALOG` (catalog) | `true`: 30 districts, 450 centres, 3 shifts, 200 to 1,200 seats per centre-shift, 30 ground-floor seats of which 10 scribe slots, proximity policy v1 | same |
+| `NOTIFICATION_QUEUE` (notification) | `notification.events` | same |
 | `S3_BUCKET_ALLOCATION` / `ALLOCATION_CHUNK_SIZE` (allocation-worker) | `ph-allocation` / `5000` placements per transaction | same |
 | `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
 
@@ -167,6 +168,53 @@ state: all 9,00,000 candidates seated, no centre-shift over capacity. The run al
 scale` (about 71 s). On the stack, load 9 lakh candidates with
 `docker compose exec allocation node node_modules/@ph/allocation/dist/load-cli.js --candidates 900000` (local only; it refuses
 `DEPLOYED=true`) and request a run as above.
+
+### 2.1 Centre cancellation (Scenario 3)
+
+1. A board administrator cancels the centre, or some of its shifts:
+   `POST /api/v1/admin/centres/{centreCode}/cancel {"shiftIds":["S2"],"reason":"…"}` (omit `shiftIds` for every
+   shift). Cancel when it takes effect: `effectiveAt` may record an earlier time, never a later one (422). The answer lists the shifts it `cancelled` and those `alreadyCancelled`; a repeat cancels and emits nothing.
+   A shift whose start time has passed is refused (`409 SHIFT_STARTED`).
+2. Allocation marks the shifts `CANCELLED` (no new seats there, ever) and queues a relocation run by itself
+   (`algorithmVersion` `relocate-1`, requested by `system:CentreCancelled`). It moves only the candidates seated in
+   cancelled shifts, in base order with accessibility candidates first, to the first free seat in D-16 order: the same
+   shift in the same district, other shifts there, their other preferences, then nearby districts (by proximity
+   hops), and last any district the proximity policy does not reach, in code order, rather than leave a candidate
+   without a seat while one is free anywhere. A relocation run with nobody left to move (another run already covered
+   the cancellation) is finalised by itself (`approvedBy: system:nothing-to-move`).
+3. The controller reviews `GET /api/v1/admin/allocation/runs/{runId}/changes` (one row per moved candidate: the
+   cancelled seat and the new one, or none) and the run's `summary.byStep`, then approves it as any run. A candidate
+   with no free seat anywhere is withdrawn and listed in `GET /api/v1/admin/allocation/exceptions`; a later resolution
+   run seats them when seats free up.
+4. On approval each moved candidate gets `AllocationChanged` (`reason: CENTRE_CANCELLED`, version + 1): admitcard
+   supersedes the old card (the public QR check shows it invalid) and draws the new one on `cards.priority`;
+   notification records one notice per candidate per version (a log sink until Scenario 13).
+
+If the relocation run is discarded, the cancelled seats are given back to their candidates; ask for a new one with
+`POST /api/v1/admin/allocation/runs {"examId":…, "relocateCancelled":true}`. A run computed before a cancellation that
+still seats someone in the cancelled shift (a base or resolution run waiting for approval) is refused at approval
+(`409 CENTRE_CANCELLED`): discard it and run it again. A cancellation while a run is writing fails that run
+(`CONFIG_CHANGED`), as before. The approval and the cancellation take the same exam lock, so an approval racing a
+cancellation either sees the shift cancelled and is refused, or commits first and the relocation run moves its seats.
+
+Order of runs: a relocation run takes the cancelled seats away when it is computed (they come back if it is
+discarded), so a second cancellation before the first relocation run is approved moves only the second shift's
+candidates; approve both. A resolution run waiting for approval when a cancellation arrives is left alone: the
+relocation run uses only the seats it leaves free, and if it seated someone in the cancelled shift it is refused at
+approval.
+
+Measured on a laptop (Windows, Docker Desktop, the whole stack), sample size only (never 900 or 9 lakh):
+
+| Sample | What | Result |
+|---|---|---|
+| 30 seated in the cancelled shift, 30 elsewhere (`relocation.int.test.ts`) | moved / other rows changed | 30 / 0; 28 new seats by D-16 step (11 same shift, 9 other shift, 4 other preference, 4 nearby), 2 withdrawn as exceptions |
+| e2e on the stack (`scenario3-cancel.e2e.test.ts`; the stack's sample seats 1 candidate in the cancelled shift) | cancel → relocation run `COMPUTED` | 0.56 s; 1 moved, every other seat counter unchanged |
+| e2e on the stack | cancel → approval → old QR invalid → new card `READY` (priority) → one notification | 1.24 s from the cancel |
+
+For 900 candidates the relocation run is the same work as the sample: the snapshot reads only the cancelled shifts'
+seats, the compute is candidates × centre-shifts (900 × 1,350, well under a second), and 900 rows are written in one
+chunk. The 900 reissued cards then go through `cards.priority` (about 0.1 s each on one worker, so a few minutes,
+ahead of any bulk backlog).
 
 ## 3. Admit-card release
 

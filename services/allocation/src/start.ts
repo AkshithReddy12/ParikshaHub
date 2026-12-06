@@ -139,7 +139,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     clock: f.clock,
     logger: f.logger,
     prefetch: 50,
-    handler: project,
+    handler: project({ outbox: f.outbox, clock: f.clock }),
   });
   const app = buildAllocation({
     db: f.database.db,

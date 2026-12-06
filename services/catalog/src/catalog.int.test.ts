@@ -237,6 +237,125 @@ describe('catalog (needs the Postgres container)', () => {
     expect(bad.statusCode).toBe(422);
   });
 
+  it('cancels a centre or some of its shifts once (FR-CENT-003); cancelling again emits nothing', async () => {
+    const cancel = (centreCode: string, body: object, key = randomUUID()) =>
+      send('POST', `/admin/centres/${centreCode}/cancel`, body, { 'idempotency-key': key });
+    expect((await cancel('C0202', {})).statusCode).toBe(422); // a reason is required
+    expect((await cancel('C0202', { shiftIds: ['S9'], reason: 'x' })).statusCode).toBe(422);
+    expect((await cancel('C9999', { reason: 'x' })).statusCode).toBe(404);
+    const candidate = signIdentity(
+      { userId: randomUUID(), role: 'CANDIDATE', candidateId: randomUUID() },
+      SECRET,
+    );
+    const forbidden = await inject(api, {
+      method: 'POST',
+      url: '/admin/centres/C0202/cancel',
+      headers: { ...candidate, 'idempotency-key': randomUUID() },
+      payload: { reason: 'x' },
+    });
+    expect(forbidden.statusCode).toBe(403);
+
+    const key = randomUUID();
+    const first = await cancel('C0202', { shiftIds: ['S2'], reason: 'Building unsafe' }, key);
+    expect(first.statusCode).toBe(202);
+    expect(first.json()).toEqual({
+      centreCode: 'C0202',
+      cancelled: ['C0202:S2'],
+      alreadyCancelled: [],
+    });
+    // The same request again (same key) answers the same; a new request for the same shift changes nothing.
+    expect(
+      (await cancel('C0202', { shiftIds: ['S2'], reason: 'Building unsafe' }, key)).json(),
+    ).toEqual(first.json());
+    expect((await cancel('C0202', { shiftIds: ['S2'], reason: 'again' })).json()).toEqual({
+      centreCode: 'C0202',
+      cancelled: [],
+      alreadyCancelled: ['C0202:S2'],
+    });
+    const cancelledEvents = await events('CentreCancelled');
+    expect(cancelledEvents).toHaveLength(1);
+    expect(cancelledEvents[0]!.payload).toEqual({
+      examId: EXAM,
+      centreCode: 'C0202',
+      centreShiftIds: ['C0202:S2'],
+      reason: 'Building unsafe',
+      effectiveAt: clock.now().toISOString(),
+    });
+    // The shift is re-published CANCELLED with its next version; the other shifts are untouched.
+    const published = await events('CentreShiftConfigured', 'C0202:S2');
+    expect(
+      published.map((e) => e.payload as { status: string; version: number }).at(-1),
+    ).toMatchObject({ status: 'CANCELLED', version: 2 });
+    const rows = await database.db
+      .select()
+      .from(centreShift)
+      .where(eq(centreShift.centreCode, 'C0202'));
+    expect(rows.map((r) => [r.shiftId, r.status]).sort()).toEqual([
+      ['S1', 'ACTIVE'],
+      ['S2', 'CANCELLED'],
+      ['S3', 'ACTIVE'],
+    ]);
+    // A capacity change later keeps it cancelled.
+    const saved = await send('PUT', '/admin/catalog/centres/C0202', {
+      districtCode: 'D02',
+      name: 'Government School 2, District 2',
+      address: '2 School Road, District 2',
+      shifts: [{ shiftId: 'S2', generalSeats: 300, groundFloorSeats: 30, scribeSlots: 10 }],
+    });
+    expect(saved.json<{ shifts: { shiftId: string; status: string }[] }>().shifts).toContainEqual(
+      expect.objectContaining({ shiftId: 'S2', status: 'CANCELLED' }),
+    );
+
+    // A cancellation in the future is refused: it takes effect when it is made.
+    const future = await cancel('C0202', {
+      reason: 'Flood',
+      effectiveAt: '2027-02-11T09:00:00+05:30',
+    });
+    expect(future.statusCode).toBe(422);
+
+    // The whole centre: the remaining shifts, in one event.
+    const all = await cancel('C0202', {
+      reason: 'Flood',
+      effectiveAt: '2026-12-05T09:00:00+05:30',
+    });
+    expect(all.json()).toEqual({
+      centreCode: 'C0202',
+      cancelled: ['C0202:S1', 'C0202:S3'],
+      alreadyCancelled: ['C0202:S2'],
+    });
+    expect((await events('CentreCancelled')).map((e) => e.payload)).toContainEqual(
+      expect.objectContaining({
+        centreShiftIds: ['C0202:S1', 'C0202:S3'],
+        effectiveAt: '2026-12-05T09:00:00+05:30',
+      }),
+    );
+    const audit = await database.db
+      .select()
+      .from(configChange)
+      .where(eq(configChange.entityId, 'C0202:S1'));
+    expect(audit.at(-1)!.body).toEqual({ status: 'CANCELLED', reason: 'Flood' });
+  });
+
+  it('refuses to cancel a shift that has started', async () => {
+    const later = new ManualClock('2027-03-01T00:00:00Z');
+    const lateApi = buildCatalog({
+      db: database.db,
+      clock: later,
+      logger,
+      identitySecret: SECRET,
+      outbox: out,
+    });
+    const res = await inject(lateApi, {
+      method: 'POST',
+      url: '/admin/centres/C0303/cancel',
+      headers: { ...admin, 'idempotency-key': randomUUID() },
+      payload: { shiftIds: ['S1'], reason: 'too late' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ error: { code: string } }>().error.code).toBe('SHIFT_STARTED');
+    await closeInjected(lateApi);
+  });
+
   it('lists centres by district with their per-shift capacity', async () => {
     const res = await inject(api, { url: '/admin/catalog/centres?district=D02', headers: admin });
     const centres = res.json<{ code: string; shifts: unknown[] }[]>();

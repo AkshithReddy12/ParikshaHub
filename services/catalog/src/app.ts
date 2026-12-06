@@ -102,6 +102,19 @@ const centreBody = z.object({
     }),
 });
 
+const cancelBody = z.object({
+  /** Omit for every shift of the centre. */
+  shiftIds: z
+    .array(code)
+    .min(1)
+    .max(20)
+    .refine((ids) => new Set(ids).size === ids.length, { message: 'each shift once' })
+    .optional(),
+  reason: z.string().trim().min(1).max(500),
+  /** When the centre became unusable (now or earlier; a future time is refused); now if omitted. */
+  effectiveAt: iso.optional(),
+});
+
 const unprocessable = (message: string) => new HttpError(422, 'VALIDATION_FAILED', message);
 
 type CentreRow = typeof centre.$inferSelect;
@@ -499,6 +512,113 @@ export function buildCatalog(deps: CatalogDeps): Express {
           return { statusCode: 200, body: centreView(saved!, rows) };
         });
         res.setHeader('etag', `"${result.body.version}"`);
+        res.status(result.statusCode).json(result.body);
+      });
+
+      /**
+       * Cancels a centre, or some of its shifts (FR-CENT-003): each named shift becomes CANCELLED for good, is
+       * re-published with its new version, and one `CentreCancelled` lists the shifts this call cancelled. Allocation
+       * then queues a delta run that moves only their candidates (FR-ALLOC-008). Shifts already cancelled are left as
+       * they are, so cancelling again emits nothing. A shift that has started cannot be cancelled.
+       */
+      app.post('/admin/centres/:centreCode/cancel', admin, ...jsonBody, async (req, res) => {
+        const centreCode = code.parse(req.params.centreCode);
+        const input = cancelBody.parse(req.body);
+        const result = await write(req, async (tx) => {
+          const [c] = await tx
+            .select()
+            .from(centre)
+            .where(eq(centre.code, centreCode))
+            .for('update');
+          if (!c) throw new HttpError(404, 'NOT_FOUND', `No centre ${centreCode}`);
+          const rows = await tx
+            .select()
+            .from(centreShift)
+            .where(eq(centreShift.centreCode, centreCode))
+            .orderBy(asc(centreShift.shiftId))
+            .for('update');
+          const named = input.shiftIds ?? rows.map((r) => r.shiftId);
+          for (const id of named) {
+            if (!rows.some((r) => r.shiftId === id)) {
+              throw unprocessable(`centre ${centreCode} has no shift ${id}`);
+            }
+          }
+          const shifts = await tx.select().from(shift);
+          const now = clock.now();
+          const targets = rows.filter((r) => named.includes(r.shiftId));
+          const toCancel = targets.filter((r) => r.status !== 'CANCELLED');
+          for (const r of toCancel) {
+            const s = shifts.find((x) => x.id === r.shiftId)!;
+            if (s.startsAt.getTime() <= now.getTime()) {
+              throw new HttpError(
+                409,
+                'SHIFT_STARTED',
+                `Shift ${s.id} has started; it cannot be cancelled`,
+              );
+            }
+          }
+          const alreadyCancelled = targets.filter((r) => r.status === 'CANCELLED').map((r) => r.id);
+          if (toCancel.length === 0) {
+            return {
+              statusCode: 202,
+              body: { centreCode, cancelled: [] as string[], alreadyCancelled },
+            };
+          }
+          const [bumped] = await tx
+            .update(centre)
+            .set({ version: c.version + 1 })
+            .where(eq(centre.code, centreCode))
+            .returning();
+          const events: NewEvent<Record<string, unknown>>[] = [];
+          for (const r of toCancel) {
+            const [row] = await tx
+              .update(centreShift)
+              .set({ status: 'CANCELLED', version: r.version + 1 })
+              .where(eq(centreShift.id, r.id))
+              .returning();
+            await audit(tx, clock, actor(req), 'centre_shift', r.id, row!.version, {
+              status: 'CANCELLED',
+              reason: input.reason,
+            });
+            events.push(
+              centreShiftConfigured(
+                row!,
+                bumped!,
+                shifts.find((x) => x.id === r.shiftId)!,
+              ),
+            );
+          }
+          // A cancellation takes effect when it is made; effectiveAt records when the centre became unusable.
+          if (input.effectiveAt && Date.parse(input.effectiveAt) > now.getTime()) {
+            throw unprocessable(
+              'effectiveAt must not be in the future: cancel when it takes effect',
+            );
+          }
+          const effectiveAt = input.effectiveAt ?? now.toISOString();
+          const cancelled = toCancel.map((r) => r.id);
+          // One event per exam (a centre's shifts may belong to different exams).
+          const examOf = (r: CentreShiftRow) => shifts.find((x) => x.id === r.shiftId)!.examId;
+          for (const examId of [...new Set(toCancel.map(examOf))].sort()) {
+            events.push({
+              type: 'CentreCancelled',
+              schemaVersion: '1.0',
+              aggregate: {
+                type: 'Centre',
+                id: `${centreCode}:${examId}`,
+                version: bumped!.version,
+              },
+              payload: {
+                examId,
+                centreCode,
+                centreShiftIds: toCancel.filter((r) => examOf(r) === examId).map((r) => r.id),
+                reason: input.reason,
+                effectiveAt,
+              },
+            });
+          }
+          await deps.outbox.addMany(tx, events);
+          return { statusCode: 202, body: { centreCode, cancelled, alreadyCancelled } };
+        });
         res.status(result.statusCode).json(result.body);
       });
     },

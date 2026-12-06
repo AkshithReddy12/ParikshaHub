@@ -14,6 +14,7 @@ import { v7 as uuidv7 } from 'uuid';
 import { z } from 'zod';
 import {
   ALGORITHM_VERSION,
+  RELOCATE_VERSION,
   RESOLVE_VERSION,
   compute,
   internPrefs,
@@ -229,14 +230,30 @@ const UNPLACED_SQL = `
    ORDER BY c.submitted_at, c.application_id`;
 
 /**
+ * Candidates for a relocation run (FR-ALLOC-008): an active seat, from a finalised run, in a cancelled centre-shift of
+ * the exam. Nobody else is read, so nobody else can move. A seat from a run not yet approved is left to that run: it
+ * cannot be approved while it seats someone in a cancelled shift.
+ */
+const RELOCATE_SQL = `
+  SELECT c.candidate_id, c.application_id, c.submitted_at, c.submitted_at::text AS at, c.district_prefs,
+         c.needs_ground_floor, c.needs_scribe, s.district_code AS from_district, s.shift_id AS from_shift
+    FROM seat_counter s
+    JOIN allocation a ON a.centre_shift_id = s.centre_shift_id AND a.active AND a.exam_id = $1
+    JOIN allocation_run r ON r.id = a.run_id AND r.status = 'FINALISED'
+    JOIN alloc_candidate c ON c.candidate_id = a.candidate_id AND c.exam_id = $1
+   WHERE s.exam_id = $1 AND s.status = 'CANCELLED'
+   ORDER BY c.submitted_at, c.application_id`;
+
+/**
  * Freezes the run's input (FR-ALLOC-001). A base run: the eligible candidates, active capacities and the latest
- * proximity policy. A resolution run: the unplaced candidates and the seats still free. Undefined if the run was
- * discarded meanwhile.
+ * proximity policy. A resolution run: the unplaced candidates and the seats still free. A relocation run: the
+ * candidates seated in cancelled centre-shifts and the seats still free. Undefined if the run was discarded meanwhile.
  */
 async function freeze(deps: WorkerDeps, run: RunRow): Promise<FrozenInput | undefined> {
   const { pool, db } = deps.database;
   const client = await pool.connect();
   const resolve = run.type === 'DELTA';
+  const relocating = run.algorithmVersion === RELOCATE_VERSION;
   let snapshot: Snapshot;
   let fingerprint: string;
   try {
@@ -254,9 +271,13 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<FrozenInput | unde
         district_prefs: string[];
         needs_ground_floor: boolean;
         needs_scribe: boolean;
+        from_district?: string;
+        from_shift?: string;
       }>(
         resolve
-          ? UNPLACED_SQL
+          ? relocating
+            ? RELOCATE_SQL
+            : UNPLACED_SQL
           : `SELECT candidate_id, application_id, submitted_at, submitted_at::text AS at, district_prefs,
                     needs_ground_floor, needs_scribe
                FROM alloc_candidate
@@ -274,6 +295,9 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<FrozenInput | unde
           prefs: internPrefs(prefsCache, r.district_prefs),
           groundFloor: r.needs_ground_floor || r.needs_scribe,
           scribe: r.needs_scribe,
+          ...(r.from_district && r.from_shift
+            ? { from: { districtCode: r.from_district, shiftId: r.from_shift } }
+            : {}),
         });
       }
       if (resolve || rows.length < READ_PAGE) break;
@@ -314,7 +338,11 @@ async function freeze(deps: WorkerDeps, run: RunRow): Promise<FrozenInput | unde
     await client.query('COMMIT');
     snapshot = {
       examId: run.examId,
-      algorithmVersion: resolve ? RESOLVE_VERSION : ALGORITHM_VERSION,
+      algorithmVersion: resolve
+        ? relocating
+          ? RELOCATE_VERSION
+          : RESOLVE_VERSION
+        : ALGORITHM_VERSION,
       proximityVersion,
       proximity: Object.fromEntries(policy.rows.map((r) => [r.district_code, r.nearby])),
       centreShifts: counters.rows.map((r) => ({
@@ -464,6 +492,7 @@ async function writeChunk(
   fingerprint: string,
 ): Promise<boolean> {
   const base = run.type === 'BASE';
+  const relocating = run.algorithmVersion === RELOCATE_VERSION;
   const chunk = result.placements.slice(start, end);
   const seats = chunk.filter((p) => p.centreShiftId !== null);
   const misses = chunk.filter((p) => p.reason !== null);
@@ -512,6 +541,27 @@ async function writeChunk(
         [run.examId],
       );
     }
+    // A relocation run first takes every chunk candidate's cancelled seat away (undone if the run is discarded), then
+    // writes their next version: the new seat, or the withdrawal of the old one for a candidate with no free seat.
+    const from = relocating ? await vacate(client, run, chunk) : undefined;
+    if (from && misses.length) {
+      await client.query(
+        `INSERT INTO allocation
+           (id, run_id, candidate_id, exam_id, centre_shift_id, seat_kind, allocation_version, active)
+         SELECT u.id, $1, u.candidate_id, $2, u.centre_shift_id, u.seat_kind::seat_kind, u.version + 1, false
+           FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::int[])
+             AS u(id, candidate_id, centre_shift_id, seat_kind, version)`,
+        [
+          run.id,
+          run.examId,
+          misses.map(() => uuidv7()),
+          misses.map((p) => p.candidateId),
+          misses.map((p) => from.get(p.candidateId)!.centreShiftId),
+          misses.map((p) => from.get(p.candidateId)!.seatKind),
+          misses.map((p) => from.get(p.candidateId)!.version),
+        ],
+      );
+    }
     if (seats.length) {
       // A base run is every candidate's first seat; a resolution run gives the next version.
       const version = base
@@ -558,7 +608,7 @@ async function writeChunk(
           'a centre-shift in the snapshot is no longer active; the run cannot claim it',
         );
       }
-      if (!base) {
+      if (!base && !relocating) {
         // The seated candidates' exceptions are resolved by this run (undone if it is discarded).
         await client.query(
           `UPDATE allocation_exception e SET resolved_run_id = $1
@@ -570,7 +620,7 @@ async function writeChunk(
       }
     }
     // A resolution run leaves the candidates it cannot place on their existing exception.
-    if (base && misses.length) {
+    if ((base || relocating) && misses.length) {
       await client.query(
         `INSERT INTO allocation_exception (candidate_id, run_id, reason)
          SELECT u.candidate_id, $1, u.reason FROM unnest($2::uuid[], $3::text[]) AS u(candidate_id, reason)`,
@@ -590,6 +640,63 @@ async function writeChunk(
   } finally {
     client.release();
   }
+}
+
+interface Vacated {
+  readonly centreShiftId: string;
+  readonly seatKind: string;
+  readonly version: number;
+}
+
+/**
+ * Takes the chunk's candidates off their seats in cancelled centre-shifts (marked as taken by this run) and releases
+ * those seats in the cancelled shifts' counters. Every candidate must still hold such a seat: the snapshot was frozen
+ * from them and only this run moves them, so anything else stops the run.
+ */
+async function vacate(
+  client: pg.PoolClient,
+  run: RunRow,
+  chunk: readonly Placement[],
+): Promise<Map<string, Vacated>> {
+  const { rows } = await client.query<{
+    candidate_id: string;
+    centre_shift_id: string;
+    seat_kind: string;
+    allocation_version: number;
+  }>(
+    `UPDATE allocation a SET active = false, superseded_by_run = $1
+       FROM seat_counter s
+      WHERE s.centre_shift_id = a.centre_shift_id AND s.status = 'CANCELLED'
+        AND a.exam_id = $2 AND a.active AND a.candidate_id = ANY($3::uuid[])
+     RETURNING a.candidate_id, a.centre_shift_id, a.seat_kind, a.allocation_version`,
+    [run.id, run.examId, chunk.map((p) => p.candidateId)],
+  );
+  if (rows.length !== chunk.length) {
+    throw new RunFailure(
+      'SEAT_CONFLICT',
+      `${chunk.length - rows.length} candidates of the snapshot no longer hold a seat in a cancelled centre-shift`,
+    );
+  }
+  await client.query(
+    `UPDATE seat_counter s
+        SET used_general = s.used_general - v.general,
+            used_ground_floor = s.used_ground_floor - v.ground_floor,
+            used_scribe = s.used_scribe - v.scribe
+       FROM (SELECT centre_shift_id,
+                    count(*) FILTER (WHERE seat_kind = 'GENERAL')::int AS general,
+                    count(*) FILTER (WHERE seat_kind <> 'GENERAL')::int AS ground_floor,
+                    count(*) FILTER (WHERE seat_kind = 'SCRIBE')::int AS scribe
+               FROM unnest($1::text[], $2::text[]) AS u(centre_shift_id, seat_kind)
+              GROUP BY centre_shift_id) v
+      WHERE s.centre_shift_id = v.centre_shift_id`,
+    [rows.map((r) => r.centre_shift_id), rows.map((r) => r.seat_kind)],
+  );
+  return new Map(
+    rows.map((r) => [
+      r.candidate_id,
+      { centreShiftId: r.centre_shift_id, seatKind: r.seat_kind, version: r.allocation_version },
+    ]),
+  );
 }
 
 const exceptionRaised = (run: RunRow, p: Placement): NewEvent => ({
@@ -628,6 +735,20 @@ async function complete(deps: WorkerDeps, runId: string): Promise<void> {
         exceptionCount: run.exceptionCount,
       },
     });
+    // A relocation run with nobody to move (its cancellation was already covered by another run) needs no review:
+    // it is finalised at once, so it never holds up a resolution run.
+    if (run.algorithmVersion === RELOCATE_VERSION && run.total === 0) {
+      const now = deps.clock.now();
+      await tx
+        .update(allocationRun)
+        .set({
+          status: 'FINALISED',
+          approvedBy: 'system:nothing-to-move',
+          finalisedAt: now,
+          publishedAt: now,
+        })
+        .where(eq(allocationRun.id, run.id));
+    }
   });
 }
 
@@ -654,6 +775,7 @@ export const ROLLBACKABLE = new Set(['QUEUED', 'RUNNING', 'COMPUTED']);
  */
 export async function rollBackRun(tx: Tx, run: RunRow, error: string): Promise<void> {
   if (!run.verifyOf) {
+    // The seats that remain: other runs' active seats, and the seats a relocation run took away (given back below).
     await tx.execute(sql`
       UPDATE seat_counter s
          SET used_general = coalesce(a.general, 0),
@@ -667,13 +789,17 @@ export async function rollBackRun(tx: Tx, run: RunRow, error: string): Promise<v
                           count(*) FILTER (WHERE seat_kind <> 'GENERAL') AS ground_floor,
                           count(*) FILTER (WHERE seat_kind = 'SCRIBE') AS scribe
                      FROM allocation
-                    WHERE exam_id = ${run.examId} AND active AND run_id <> ${run.id}
+                    WHERE exam_id = ${run.examId}
+                      AND ((active AND run_id <> ${run.id}) OR superseded_by_run = ${run.id})
                     GROUP BY centre_shift_id) a ON a.centre_shift_id = k.centre_shift_id
         LEFT JOIN (SELECT centre_shift_id, count(*) AS reclaimed
                      FROM allocation WHERE run_id = ${run.id} AND from_released
                     GROUP BY centre_shift_id) r ON r.centre_shift_id = k.centre_shift_id
        WHERE s.centre_shift_id = k.centre_shift_id AND k.exam_id = ${run.examId}`);
     await tx.execute(sql`DELETE FROM allocation WHERE run_id = ${run.id}`);
+    await tx.execute(
+      sql`UPDATE allocation SET active = true, superseded_by_run = NULL WHERE superseded_by_run = ${run.id}`,
+    );
     await tx.execute(
       sql`UPDATE allocation_exception SET resolved_run_id = NULL WHERE resolved_run_id = ${run.id}`,
     );
@@ -749,21 +875,26 @@ export async function publishAllocations(deps: WorkerDeps, runId: string): Promi
       }
       await deps.outbox.addMany(
         tx,
-        rows.map((a) => ({
-          type: 'AllocationChanged',
-          schemaVersion: '1.0',
-          aggregate: { type: 'Allocation', id: a.candidateId, version: a.allocationVersion },
-          payload: {
-            candidateId: a.candidateId,
-            examId: a.examId,
-            allocationVersion: a.allocationVersion,
-            runId: a.runId,
-            centreShiftId: a.centreShiftId,
-            seatKind: a.seatKind,
-            active: a.active,
-            reason: run.type === 'BASE' ? 'BASE_RUN' : 'EXCEPTION_RESOLVED',
-          },
-        })),
+        rows.map((a) => {
+          // The run's seat (a later relocation may have taken it away since: the next version says so), or a
+          // relocation run's withdrawal of a cancelled seat for a candidate it could not place.
+          const seated = a.active || a.supersededByRun !== null;
+          return {
+            type: 'AllocationChanged',
+            schemaVersion: '1.0',
+            aggregate: { type: 'Allocation', id: a.candidateId, version: a.allocationVersion },
+            payload: {
+              candidateId: a.candidateId,
+              examId: a.examId,
+              allocationVersion: a.allocationVersion,
+              runId: a.runId,
+              centreShiftId: seated ? a.centreShiftId : null,
+              seatKind: seated ? a.seatKind : null,
+              active: seated,
+              reason: changeReason(run),
+            },
+          };
+        }),
       );
       await tx
         .update(allocationRun)
@@ -773,6 +904,12 @@ export async function publishAllocations(deps: WorkerDeps, runId: string): Promi
     });
     if (done) return;
   }
+}
+
+/** AllocationChanged `reason`: which kind of run made the change. */
+function changeReason(run: RunRow): string {
+  if (run.type === 'BASE') return 'BASE_RUN';
+  return run.algorithmVersion === RELOCATE_VERSION ? 'CENTRE_CANCELLED' : 'EXCEPTION_RESOLVED';
 }
 
 /** The next run number for an exam. */

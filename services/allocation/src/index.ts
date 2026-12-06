@@ -1,5 +1,6 @@
 export {
   ALGORITHM_VERSION,
+  RELOCATE_VERSION,
   allocate,
   decodeSnapshot,
   encodeSnapshot,
@@ -7,8 +8,15 @@ export {
   type Placement,
   type Snapshot,
 } from './allocate.js';
-export { approveRun, buildAllocation, requestRun, runView, type AllocationDeps } from './app.js';
-export { PROJECTED_EVENTS, project } from './projections.js';
+export {
+  approveRun,
+  buildAllocation,
+  queueRelocation,
+  requestRun,
+  runView,
+  type AllocationDeps,
+} from './app.js';
+export { PROJECTED_EVENTS, project, type ProjectionDeps } from './projections.js';
 export {
   QUEUES,
   allocationJobs,

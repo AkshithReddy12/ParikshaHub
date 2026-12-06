@@ -76,6 +76,15 @@ theirs is drawn again, on `cards.priority`, ahead of the bulk run. Anyone can ch
 or not, the card version, a masked name, centre and shift, nothing else. The old card shows invalid within 60 seconds.
 docs/operations.md §3 has the sample measurements. `tests/e2e/scenario5-photo.e2e.test.ts` runs this through the stack.
 
+**Centre cancelled (Scenario 3).** As `demo.board_admin`, `POST /api/v1/admin/centres/{centreCode}/cancel` with
+`{"shiftIds":["S1"],"reason":"…"}` and an `Idempotency-Key`. Allocation queues a relocation run by itself that moves
+only the candidates seated there (same shift in the district first, then other shifts, other preferences, nearby
+districts; accessibility candidates first). As `demo.controller`, review
+`GET /api/v1/admin/allocation/runs/{runId}/changes` and approve it: the moved candidates' old cards turn invalid in the
+QR check, new cards are drawn on the priority queue, and each moved candidate gets one notification
+(`GET /api/v1/admin/notifications?candidateId=…`; a log sink for now). docs/operations.md §2.1 has the runbook and the
+sample measurements. `tests/e2e/scenario3-cancel.e2e.test.ts` runs this through the stack.
+
 **Answer-sheet upload (Scenario 7).** As `demo.hub`, `POST /api/v1/hub/sessions` opens a batch with its manifest,
 `PUT /api/v1/hub/sessions/{id}/sheets/{sheetKey}` sends each sheet image, `GET /api/v1/hub/sessions/{id}` lists what is
 still missing after a broken upload, and `POST /api/v1/hub/sessions/{id}/commit` closes the batch. `ingest-worker`

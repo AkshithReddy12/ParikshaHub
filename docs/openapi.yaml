@@ -796,13 +796,20 @@ paths:
                   description: >-
                     A resolution run (type DELTA, parent = the base run, FR-ALLOC-009): seats the open exceptions of
                     the finalised runs in the nearest free seats, by proximity hops from the candidate's preferences
+                relocateCancelled:
+                  type: boolean
+                  description: >-
+                    A relocation run (type DELTA, algorithm relocate-1, FR-ALLOC-008): moves the candidates still
+                    seated in cancelled centre-shifts, in D-16 order. Allocation queues one by itself on
+                    CentreCancelled; ask for one by hand after discarding one
       description: |
         The worker freezes the snapshot when it starts the run (eligible candidates, active capacities, latest proximity
         policy; for a resolution run the unplaced candidates and the free seats), computes it and writes it in
         resumable chunks; the run is then COMPUTED and waits for approval. A run that cannot finish ends FAILED with a
         reason code in `error`. 409 BASE_RUN_EXISTS when the exam already has a base run that has not failed;
         409 NO_FINALISED_RUN for verifyOnly or resolveExceptions without a finalised (base) run; 409 RUN_IN_PROGRESS
-        while another resolution run is not finalised or discarded; 422 for verifyOnly with resolveExceptions.
+        while another resolution or relocation run is not finalised or discarded (resolveExceptions); 422 when more
+        than one of verifyOnly, resolveExceptions and relocateCancelled is set.
         Controller only.
       responses:
         '202': { description: 'Run queued', content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
@@ -825,10 +832,51 @@ paths:
     post:
       tags: [Admin]
       summary: Finalise a computed run (controller); emits AllocationChanged per candidate
+      description: |
+        409 RUN_NOT_APPROVABLE unless COMPUTED; 409 CENTRE_CANCELLED when the run seats a candidate in a centre-shift
+        cancelled after it was computed (discard it and run again).
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { name: runId, in: path, required: true, schema: { type: string } }]
       responses:
         '200': { description: 'Finalised (or already)', content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
+  /admin/allocation/runs/{runId}/changes:
+    get:
+      tags: [Admin]
+      summary: What a run changes, one row per candidate (controller, board admin)
+      description: |
+        For a relocation run (Scenario 3) the rows are exactly the candidates of the cancelled centre-shifts: the seat
+        they had (`from`) and the seat they get (`to`; null = withdrawn, listed as an exception). Review it before
+        approving. 500 per page, by candidate id.
+      parameters: [{ name: runId, in: path, required: true, schema: { type: string } }, { $ref: '#/components/parameters/Cursor' }]
+      responses:
+        '200':
+          description: 'OK'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runId: { type: string }
+                  nextCursor: { type: [string, 'null'] }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        candidateId: { type: string }
+                        allocationVersion: { type: integer }
+                        from:
+                          type: [object, 'null']
+                          properties:
+                            centreShiftId: { type: string }
+                            seatKind: { type: string, enum: [GENERAL, GROUND_FLOOR, SCRIBE] }
+                            allocationVersion: { type: integer }
+                        to:
+                          type: [object, 'null']
+                          properties:
+                            centreShiftId: { type: string }
+                            seatKind: { type: string, enum: [GENERAL, GROUND_FLOOR, SCRIBE] }
+        '404': { $ref: '#/components/responses/NotFound' }
   /admin/allocation/runs/{runId}/discard:
     post:
       tags: [Admin]
@@ -845,7 +893,7 @@ paths:
   /admin/allocation/exceptions:
     get:
       tags: [Admin]
-      summary: Unallocated candidates of the exam's base run not yet resolved, with reason codes (controller, board admin)
+      summary: Unallocated candidates of the exam's base and relocation runs not yet resolved, with reason codes (controller, board admin)
       parameters: [{ name: examId, in: query, required: true, schema: { type: string } }, { $ref: '#/components/parameters/Cursor' }]
       responses:
         '200':
@@ -863,6 +911,7 @@ paths:
                       type: object
                       properties:
                         candidateId: { type: string }
+                        runId: { type: string, description: The run that left the candidate without a seat }
                         applicationId: { type: string }
                         reason: { type: string, enum: [NO_ACCESSIBLE_SEAT, NO_SEAT_IN_RANGE] }
                         districtPrefs: { type: array, items: { type: string } }
@@ -878,7 +927,13 @@ paths:
   /admin/centres/{centreCode}/cancel:
     post:
       tags: [Admin]
-      summary: Cancel a centre (or some of its shifts); triggers a delta allocation run
+      summary: Cancel a centre (or some of its shifts); triggers a delta allocation run (board admin)
+      description: |
+        FR-CENT-003. The named shifts (all if `shiftIds` is omitted) become CANCELLED for good; `CentreCancelled` lists
+        the ones this call cancelled, and allocation queues a relocation run for their candidates (FR-ALLOC-008) for
+        the controller to review (`GET /admin/allocation/runs/{runId}/changes`) and approve. Shifts already cancelled
+        are reported and left alone, so cancelling again emits nothing. 404 unknown centre; 422 a shift the centre does
+        not have; 409 SHIFT_STARTED for a shift whose start time has passed.
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { name: centreCode, in: path, required: true, schema: { type: string } }]
       requestBody:
         required: true
@@ -890,8 +945,47 @@ paths:
               properties:
                 shiftIds: { type: array, items: { type: string }, description: Omit for all shifts }
                 reason: { type: string }
+                effectiveAt: { type: string, format: date-time, description: 'When the centre became unusable: now (the default) or earlier; a future time is 422 (cancel when it takes effect)' }
       responses:
-        '202': { description: 'Cancellation recorded; delta run queued' }
+        '202':
+          description: 'Cancellation recorded; delta run queued'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  centreCode: { type: string }
+                  cancelled: { type: array, items: { type: string }, description: Centre-shift ids this call cancelled }
+                  alreadyCancelled: { type: array, items: { type: string } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/notifications:
+    get:
+      tags: [Admin]
+      summary: A candidate's notifications (controller, board admin)
+      description: |
+        One per (candidate, event, source version) (FR-NOT-003): a seat changed or withdrawn by a relocation or
+        resolution run is notified once per allocation version. Sent to a log sink until the WhatsApp and SMS adapters.
+      parameters: [{ name: candidateId, in: query, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: 'OK (at most 200, oldest first)'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        type: { type: string, enum: [SEAT_CHANGED, SEAT_WITHDRAWN] }
+                        sourceVersion: { type: string }
+                        channel: { type: string, enum: [LOG] }
+                        data: { type: object }
+                        createdAt: { type: string, format: date-time }
   /admin/admit-cards/release:
     post:
       tags: [Admin]

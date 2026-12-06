@@ -2,10 +2,13 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   ALGORITHM_VERSION,
+  RELOCATE_VERSION,
   RESOLVE_VERSION,
   allocate,
+  compute,
   decodeSnapshot,
   encodeSnapshot,
+  relocate,
   resolveExceptions,
   type Snapshot,
   type SnapshotCandidate,
@@ -354,5 +357,107 @@ describe('resolveExceptions (FR-ALLOC-009)', () => {
       0,
     );
     if (generalLeft > 0) expect(a.summary.exceptions.NO_SEAT_IN_RANGE).toBe(0);
+  });
+});
+
+describe('relocate (FR-ALLOC-008, D-16)', () => {
+  const moved = (prefs: string[], from: string, extra: Partial<SnapshotCandidate> = {}) => {
+    const [districtCode, shiftId] = from.split('/') as [string, string];
+    return candidate(prefs, { from: { districtCode, shiftId }, ...extra });
+  };
+  const relocation = (
+    centreShifts: SnapshotCentreShift[],
+    candidates: SnapshotCandidate[],
+    proximity: Record<string, string[]> = {},
+  ): Snapshot => ({
+    ...snapshot(centreShifts, candidates, proximity),
+    algorithmVersion: RELOCATE_VERSION,
+  });
+
+  it('tries the same shift in the district, other shifts there, other preferences, then nearby districts', () => {
+    // Cancelled: a centre in D1, shift S2. Free seats: one in D1/S2, one in D1/S1, one in D2 (pref 2), one in D9.
+    const a = moved(['D1', 'D2', 'D3'], 'D1/S2');
+    const b = moved(['D1', 'D2', 'D3'], 'D1/S2');
+    const c = moved(['D1', 'D2', 'D3'], 'D1/S2');
+    const d = moved(['D1', 'D2', 'D3'], 'D1/S2');
+    const e = moved(['D1', 'D2', 'D3'], 'D1/S2');
+    const result = relocate(
+      relocation(
+        [cs('C1:S1', 'D1', 1), cs('C2:S2', 'D1', 1), cs('C5:S3', 'D2', 1), cs('C9:S1', 'D9', 1)],
+        [e, d, c, b, a],
+        { D3: ['D9'] },
+      ),
+    );
+    expect(result.placements.map((p) => [p.candidateId, p.centreShiftId, p.rank])).toEqual([
+      [a.candidateId, 'C2:S2', 1],
+      [b.candidateId, 'C1:S1', 2],
+      [c.candidateId, 'C5:S3', 3],
+      [d.candidateId, 'C9:S1', 4],
+      [e.candidateId, null, 0],
+    ]);
+    expect(result.summary.byStep).toEqual({
+      sameShiftSameDistrict: 1,
+      otherShiftSameDistrict: 1,
+      otherPreference: 1,
+      nearby: 1,
+    });
+    expect(result.summary.exceptions.NO_SEAT_IN_RANGE).toBe(1);
+  });
+
+  it('places accessibility candidates first, on ground-floor seats, even when they submitted later', () => {
+    const general = moved(['D1', 'D2', 'D3'], 'D1/S1');
+    const scribe = moved(['D1', 'D2', 'D3'], 'D1/S1', { groundFloor: true, scribe: true });
+    const result = relocate(
+      relocation([cs('C2:S1', 'D1', 0, 1, 1), cs('C3:S1', 'D1', 1)], [general, scribe]),
+    );
+    expect(result.pass1Count).toBe(1);
+    expect(result.placements).toEqual([
+      expect.objectContaining({
+        candidateId: scribe.candidateId,
+        centreShiftId: 'C2:S1',
+        seatKind: 'SCRIBE',
+      }),
+      expect.objectContaining({
+        candidateId: general.candidateId,
+        centreShiftId: 'C3:S1',
+        seatKind: 'GENERAL',
+      }),
+    ]);
+  });
+
+  it('is deterministic: the same input in any order gives the same result and hash, also after encoding', () => {
+    const rand = prng(7);
+    const districts = ['D1', 'D2', 'D3', 'D4'];
+    const centreShifts = districts.flatMap((d, i) =>
+      ['S1', 'S2'].map((sh) => cs(`C${i}:${sh}`, d, Math.floor(rand() * 4), 2, 1)),
+    );
+    const candidates = Array.from({ length: 30 }, () =>
+      moved([...districts].sort(() => rand() - 0.5).slice(0, 3), 'D1/S1', {
+        groundFloor: rand() < 0.2,
+      }),
+    );
+    const snap = relocation(centreShifts, candidates, { D1: ['D4'] });
+    const first = relocate(snap);
+    const again = relocate({ ...snap, candidates: [...candidates].reverse() });
+    expect(again.resultHash.equals(first.resultHash)).toBe(true);
+    const { gzipped, hash } = encodeSnapshot(snap);
+    const decoded = decodeSnapshot(gzipped, hash);
+    expect(decoded.candidates.every((c) => c.from?.districtCode === 'D1')).toBe(true);
+    expect(compute(decoded).resultHash.equals(first.resultHash)).toBe(true);
+    // Never more seats than free.
+    const used = new Map<string, number>();
+    for (const p of first.placements) {
+      if (p.centreShiftId) used.set(p.centreShiftId, (used.get(p.centreShiftId) ?? 0) + 1);
+    }
+    for (const s of centreShifts) {
+      expect(used.get(s.id) ?? 0).toBeLessThanOrEqual(s.generalSeats + s.groundFloorSeats);
+    }
+  });
+
+  it('refuses a candidate with no cancelled seat, and a snapshot for another algorithm', () => {
+    expect(() =>
+      relocate(relocation([cs('C1:S1', 'D1', 1)], [candidate(['D1', 'D2', 'D3'])])),
+    ).toThrow(/no cancelled seat/);
+    expect(() => relocate(snapshot([], []))).toThrow(/not relocate-1/);
   });
 });
