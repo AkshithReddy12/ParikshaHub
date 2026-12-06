@@ -77,3 +77,25 @@ export function shiftTimesProblem(t: {
   if (!(g! <= s!)) return 'The gate must close at or before the start.';
   return null;
 }
+
+/**
+ * The body of a centre cancellation: always the shifts the person ticked, never "every shift". The catalog reads a
+ * missing list as all of the centre's shifts at the time the request arrives, which may include one added after the
+ * page loaded that nobody confirmed. Cancelling is final.
+ */
+export function cancelBody(picked: readonly string[], reason: string, effectiveAt: string | null) {
+  return {
+    shiftIds: [...picked].sort(),
+    reason: reason.trim(),
+    ...(effectiveAt ? { effectiveAt } : {}),
+  };
+}
+
+/** "S1 and S3", "S1, S2 and S3". */
+export function listed(items: readonly string[]): string {
+  if (items.length <= 1) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items.at(-1)!}`;
+}
+
+/** The browser's time zone, to label `datetime-local` inputs. */
+export const browserTimeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone;

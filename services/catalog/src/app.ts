@@ -52,7 +52,11 @@ const districtsBody = z
   .min(1)
   .max(1_000);
 
-const policyBody = z.object({ policy: z.record(code, z.array(code).max(50)) });
+const policyBody = z.object({
+  policy: z.record(code, z.array(code).max(50)),
+  /** The version this one was made from: refused if another was published since (optional, as for API clients). */
+  baseVersion: z.number().int().min(0).optional(),
+});
 
 const shiftsBody = z
   .array(
@@ -269,7 +273,7 @@ export function buildCatalog(deps: CatalogDeps): Express {
       });
 
       app.post('/admin/catalog/proximity-policies', admin, ...jsonBody, async (req, res) => {
-        const { policy } = policyBody.parse(req.body);
+        const { policy, baseVersion } = policyBody.parse(req.body);
         const result = await write(req, async (tx) => {
           const known = new Set((await tx.select().from(district)).map((d) => d.code));
           for (const [from, nearby] of Object.entries(policy)) {
@@ -284,10 +288,20 @@ export function buildCatalog(deps: CatalogDeps): Express {
           }
           const missing = [...known].filter((d) => !(d in policy));
           if (missing.length) throw unprocessable(`no entry for ${missing.join(', ')}`);
+          // One publisher at a time, so the version read here is still the latest when this one is written.
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('catalog-proximity-policy'))`);
           const [latest] = await tx
             .select({ v: max(proximityPolicy.version) })
             .from(proximityPolicy);
-          const version = (latest?.v ?? 0) + 1;
+          const current = latest?.v ?? 0;
+          if (baseVersion !== undefined && baseVersion !== current) {
+            throw new HttpError(
+              409,
+              'VERSION_CONFLICT',
+              `The policy changed: version ${current} is the latest, not ${baseVersion}; reload it`,
+            );
+          }
+          const version = current + 1;
           await tx.insert(proximityPolicy).values(
             Object.entries(policy).map(([districtCode, nearby]) => ({
               version,

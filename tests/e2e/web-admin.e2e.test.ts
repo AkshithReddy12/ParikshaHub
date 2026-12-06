@@ -96,30 +96,57 @@ describe('web app: board administrator screens', () => {
       );
     }
 
-    // 4. Cancel S1 of the new centre: only once the reason is given and the warning ticked.
+    // 4. Cancel S1 of the new centre: only once the reason is given and the warning ticked. The button says exactly
+    // what will happen, and the request names the ticked shifts.
     await nav(page, 'Cancel a centre');
     await page.getByRole('heading', { name: 'Cancel a centre' }).waitFor();
     await page.locator('select[name=district]').selectOption(DISTRICT);
     await page.locator('select[name=centre]').selectOption(code);
     await page.getByRole('checkbox', { name: /^S1 / }).check();
-    const cancel = page.getByRole('button', { name: 'Cancel 1 shift' });
+    const cancelS1 = page.getByRole('button', {
+      name: `Cancel S1 at ${code} · Browser test college`,
+    });
     await page.getByLabel('Reason').fill('Browser test: building closed');
-    expect(await cancel.isDisabled()).toBe(true);
-    await page.getByLabel('I understand that cancelling cannot be undone').check();
-    await cancel.click();
+    expect(await cancelS1.isDisabled()).toBe(true);
+    const sure = page.getByLabel('I understand that cancelling cannot be undone');
+    await sure.check();
+    const cancelRequest = (): Promise<unknown> =>
+      page
+        .waitForRequest(
+          (r) => r.method() === 'POST' && r.url().endsWith(`/admin/centres/${code}/cancel`),
+        )
+        .then((r) => r.postDataJSON() as unknown);
+    let sent = cancelRequest();
+    await cancelS1.click();
+    expect(await sent).toMatchObject({ shiftIds: ['S1'], reason: 'Browser test: building closed' });
     expect(await page.getByRole('status').innerText()).toMatch(
       new RegExp(`^Cancelled ${code}:S1\\.`),
     );
-    // S1 is now shown as cancelled and cannot be picked again; S2 and S3 still can.
+    // S1 is now shown as cancelled and cannot be picked again.
     await page.getByText('Cancelled', { exact: true }).waitFor();
     expect(await page.getByRole('checkbox', { name: /^S1 / }).count()).toBe(0);
-    expect(await page.getByRole('checkbox', { name: /^S2 / }).isEnabled()).toBe(true);
+
+    // 5. Every remaining shift ticked: the request still lists them, never "every shift" (which the catalog would read
+    // as all of the centre's shifts when it arrives, including one added since the page loaded).
+    await page.getByRole('checkbox', { name: /^S2 / }).check();
+    await page.getByRole('checkbox', { name: /^S3 / }).check();
+    await sure.check();
+    sent = cancelRequest();
+    await page
+      .getByRole('button', { name: `Cancel S2 and S3 at ${code} · Browser test college` })
+      .click();
+    expect(await sent).toMatchObject({ shiftIds: ['S2', 'S3'] });
+    // The result replaces the first one once this cancel is done.
+    await page.getByText(`Cancelled ${code}:S2, ${code}:S3.`).waitFor();
+    // A new centre has no seated candidates, so no one is moved; relocation itself is Scenario 3's test.
 
     // Exam setup shows it too.
     await nav(page, 'Exam setup');
     await page.getByRole('heading', { name: 'Exam setup' }).waitFor();
     await page.locator('select[name=district]').selectOption(DISTRICT);
-    expect(await page.getByTestId(`seats-${code}-S1`).innerText()).toMatch(/Cancelled/);
+    for (const shift of ['S1', 'S2', 'S3']) {
+      expect(await page.getByTestId(`seats-${code}-${shift}`).innerText()).toMatch(/Cancelled/);
+    }
     expect(errors).toEqual([]);
     await context.close();
   });

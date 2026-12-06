@@ -203,6 +203,24 @@ describe('catalog (needs the Postgres container)', () => {
     });
     expect(versions.json<{ version: number }[]>().map((v) => v.version)).toEqual([1, 2]);
     expect(await events('ProximityPolicyPublished')).toHaveLength(2);
+
+    // Made from an older version (another admin published meanwhile): refused, nothing published.
+    const stale = await send('POST', '/admin/catalog/proximity-policies', {
+      policy: { ...policy, D01: ['D02'] },
+      baseVersion: 1,
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json<{ error: { code: string; message: string } }>().error).toMatchObject({
+      code: 'VERSION_CONFLICT',
+      message: expect.stringMatching(/version 2 is the latest, not 1/) as unknown,
+    });
+    const fresh = await send('POST', '/admin/catalog/proximity-policies', {
+      policy: { ...policy, D01: ['D02'] },
+      baseVersion: 2,
+    });
+    expect(fresh.statusCode).toBe(201);
+    expect(fresh.json()).toMatchObject({ version: 3 });
+    expect(await events('ProximityPolicyPublished')).toHaveLength(3);
   });
 
   it('re-publishes every centre-shift of a shift whose times change', async () => {
