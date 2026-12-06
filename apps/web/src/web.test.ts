@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, describeError, toApiError } from './api';
+import { changedQuestions, keyText, nextKeyStatuses, parseKey, pickSheets, sheetOf } from './hub';
 import { tokenFrom } from './qr';
 import { MENU, ROLES, isRole } from './roles';
 import { readSession } from './session';
@@ -270,5 +271,57 @@ describe('controller helpers', () => {
       working: false,
       missing: 1,
     });
+  });
+});
+
+describe('hub and answer key helpers', () => {
+  const file = (name: string, size = 10) =>
+    new File([new Uint8Array(size)], name, { type: 'image/png' });
+
+  it('names a sheet from its file, and builds the batch from the files picked', () => {
+    expect(sheetOf('R00000003.png')).toEqual({ rollNo: 'R00000003', serial: '1' });
+    expect(sheetOf('R900000001~2.PNG')).toEqual({ rollNo: 'R900000001', serial: '2' });
+    expect(sheetOf('answer-key-S1.txt')).toBeNull();
+    expect(sheetOf('../R1.png')).toBeNull();
+    const picked = pickSheets(
+      [file('R2.png'), file('R1.png'), file('answer-key-S1.txt')],
+      'EXAM-2026',
+      'S1',
+    );
+    expect(picked).toMatchObject({ skipped: ['answer-key-S1.txt'], problem: null });
+    expect(picked.sheets.map((s) => s.sheetKey)).toEqual([
+      'EXAM-2026:S1:R1:1',
+      'EXAM-2026:S1:R2:1',
+    ]);
+    expect(pickSheets([file('R1.png'), file('R1~1.png')], 'E', 'S1').problem).toMatch(/twice/);
+    expect(pickSheets([file('R1.png', 0)], 'E', 'S1').problem).toMatch(/empty/);
+  });
+
+  it('reads a typed key of 150 answers, with double answers and dropped questions', () => {
+    const answers = Array.from({ length: 150 }, (_v, i) => 'ABCD'[i % 4]!);
+    answers[1] = 'ca';
+    answers[2] = 'x';
+    const parsed = parseKey(answers.join(' '));
+    expect(parsed.problem).toBeNull();
+    expect(parsed.questions?.slice(0, 3)).toEqual([
+      { qNo: 1, accepted: ['A'], dropped: false },
+      { qNo: 2, accepted: ['A', 'C'], dropped: false },
+      { qNo: 3, accepted: [], dropped: true },
+    ]);
+    expect(parseKey('A B C').problem).toBe('The key has 3 answers; it needs 150');
+    expect(parseKey([...answers.slice(0, 149), 'E'].join('\n')).problem).toMatch(/^Question 150/);
+    expect(parseKey([...answers.slice(0, 149), 'AA'].join(',')).problem).toMatch(/^Question 150/);
+    // As text again (to revise it), and what a revision changes.
+    const text = keyText(parsed.questions!);
+    expect(text.split('\n')[0]).toBe('A AC X D A');
+    expect(parseKey(text).questions).toEqual(parsed.questions);
+    const revised = parsed.questions!.map((q) => (q.qNo === 5 ? { ...q, accepted: ['B'] } : q));
+    expect(changedQuestions(parsed.questions!, revised)).toEqual([5]);
+  });
+
+  it('offers the key statuses the evaluation service accepts next', () => {
+    expect(nextKeyStatuses(undefined)).toEqual(['PROVISIONAL', 'FINAL']);
+    expect(nextKeyStatuses('PROVISIONAL')).toEqual(['REVISED', 'FINAL']);
+    expect(nextKeyStatuses('FINAL')).toEqual([]);
   });
 });

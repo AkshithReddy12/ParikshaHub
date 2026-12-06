@@ -19,3 +19,6 @@ backups/
 # Local env files of any name
 *.env
 !.env.example
+
+# Sample answer sheets for the hub screen (pnpm sample-sheets)
+sample-sheets/

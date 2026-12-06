@@ -20,6 +20,7 @@
     "test:integration": "vitest run --project integration",
     "test:e2e": "vitest run --project e2e",
     "dlq": "pnpm --filter @ph/platform build && node packages/platform/dist/events/dlq-cli.js",
+    "sample-sheets": "pnpm --filter @ph/sim-hub build && node simulators/hub/dist/sample-cli.js",
     "up": "docker compose up -d --build --wait",
     "down": "docker compose down"
   },

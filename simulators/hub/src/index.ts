@@ -11,3 +11,10 @@ export {
   type OmrRecord,
   type SheetSpec,
 } from './sheet.js';
+export {
+  MAX_SAMPLE,
+  parseSampleArgs,
+  sampleFiles,
+  sampleKey,
+  type SampleOptions,
+} from './sample.js';

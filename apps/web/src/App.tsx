@@ -12,12 +12,16 @@ import { ExamSetup } from './pages/ExamSetup';
 import { Application } from './pages/Application';
 import { Fees } from './pages/Fees';
 import { Home } from './pages/Home';
+import { Alerts } from './pages/Alerts';
+import { HubUpload } from './pages/HubUpload';
 import { Login } from './pages/Login';
 import { Marks } from './pages/Marks';
+import { MarksLookup } from './pages/MarksLookup';
 import { NotFound } from './pages/NotFound';
 import { Notifications } from './pages/Notifications';
 import { QrCheck } from './pages/QrCheck';
 import { Register } from './pages/Register';
+import { Scoring } from './pages/Scoring';
 
 /**
  * Signed-in pages: anyone else goes to the login page, and comes back here after. With `roles`, another role is told
@@ -53,6 +57,8 @@ const staff = (page: ReactNode) => (
   <RequireSession roles={['CONTROLLER', 'BOARD_ADMIN']}>{page}</RequireSession>
 );
 
+const hub = (page: ReactNode) => <RequireSession roles={['HUB']}>{page}</RequireSession>;
+
 export function App() {
   return (
     <Routes>
@@ -79,6 +85,10 @@ export function App() {
         <Route path="/admin/allocation/runs/:runId" element={staff(<AllocationRun />)} />
         <Route path="/admin/admit-cards" element={staff(<AdmitCards />)} />
         <Route path="/admin/notifications" element={staff(<Notifications />)} />
+        <Route path="/admin/scoring" element={staff(<Scoring />)} />
+        <Route path="/admin/marks" element={staff(<MarksLookup />)} />
+        <Route path="/admin/alerts" element={staff(<Alerts />)} />
+        <Route path="/hub/sessions" element={hub(<HubUpload />)} />
         <Route path="*" element={<NotFound />} />
       </Route>
     </Routes>

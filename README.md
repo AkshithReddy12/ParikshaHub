@@ -45,7 +45,15 @@ and download and check the admit card once a seat is allocated, and see their ma
 cancels a centre or some of its shifts. The exam controller (`demo.controller`) starts allocation runs and approves or
 discards them (with each run's summary and who moves), seats the exceptions, verifies the base run, releases admit
 cards and follows their progress, and looks up a candidate's notifications; the board administrator reads these
-pages. To work on it with live reload, run the stack and
+pages. A scanning hub (`demo.hub`) sends a batch of answer-sheet images; sending the same batch again after a dropped
+connection sends only what the server has not got. The controller publishes and revises each shift's answer key,
+watches the scoring runs, looks up a roll number's marks with what each key revision changed, and acknowledges
+alerts for sheets that could not be read; the board administrator reads these too. Sample sheets for the hub screen
+(at most 30) and their shift's answer key:
+`pnpm sample-sheets -- --count 20 --shift S1 --rolls R00000001 --corrupt 5` writes `sample-sheets/` (`--rolls`
+puts real candidates' roll numbers first, so their marks show on their Marks page; `--corrupt` cuts those sheets
+short, so they are set aside and an alert opens). Demo order: candidates apply and pay before the base run, since an
+exam has one base run. To work on it with live reload, run the stack and
 `pnpm --filter @ph/web dev` (http://localhost:5173, API calls go to :8080).
 
 ```sh
