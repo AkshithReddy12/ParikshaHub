@@ -18,6 +18,8 @@ export interface ApiOptions {
   readonly body?: unknown;
   readonly token?: string | null;
   readonly headers?: Record<string, string>;
+  /** Raw bytes to send instead of a JSON body (a scanned sheet), with their content type. */
+  readonly bytes?: { readonly data: ArrayBuffer; readonly contentType: string };
 }
 
 /** The error a failed response carries, or a generic one when it is not the API's JSON. */
@@ -42,6 +44,9 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   if (options.body !== undefined) {
     headers['content-type'] = 'application/json';
     body = JSON.stringify(options.body);
+  } else if (options.bytes) {
+    headers['content-type'] = options.bytes.contentType;
+    body = options.bytes.data;
   }
   const res = await fetch(`${API}${path}`, {
     method: options.method ?? (body ? 'POST' : 'GET'),

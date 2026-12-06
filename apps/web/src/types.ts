@@ -266,3 +266,115 @@ export interface NotificationItem {
   data: Record<string, unknown>;
   createdAt: string;
 }
+
+/** A hub's upload session (scanning service). */
+export interface UploadSession {
+  sessionId: string;
+  hubId: string;
+  batchId: string;
+  examId: string;
+  shiftId: string;
+  status: 'OPEN' | 'COMMITTED';
+  manifestCount: number;
+  acceptedCount: number;
+  pendingCount: number;
+  quarantinedCount: number;
+  conflictCount: number;
+  complete: boolean;
+  counts: Record<string, number>;
+  missing: string[];
+  problems: { sheetKey: string; problem: 'QUARANTINED' | 'CONFLICT'; reason?: string }[];
+}
+
+/** One sheet's answer key question (evaluation service). */
+export interface KeyQuestionView {
+  qNo: number;
+  accepted: string[];
+  dropped: boolean;
+}
+
+export interface AnswerKeys {
+  examId: string;
+  shifts: {
+    shiftId: string;
+    current: {
+      keyVersionId: string;
+      number: number;
+      status: 'PROVISIONAL' | 'REVISED' | 'FINAL';
+      questions: KeyQuestionView[];
+    };
+    versions: {
+      keyVersionId: string;
+      number: number;
+      status: string;
+      reason: string | null;
+      publishBatch: string;
+      publishedAt: string;
+    }[];
+  }[];
+}
+
+export interface PublishedKeys {
+  publishBatch: string;
+  sagaId: string;
+  versions: {
+    keyVersionId: string;
+    shiftId: string;
+    number: number;
+    status: string;
+    runId: string;
+    chunks: number;
+    changedQuestions: number[] | null;
+  }[];
+}
+
+export interface ScoringProgress {
+  examId: string;
+  sheets: { shiftId: string; state: string; n: number }[];
+  runs: {
+    runId: string;
+    shiftId: string;
+    keyVersion: number;
+    status: string;
+    chunks: { total: number; done: number };
+    sheetCount: number | null;
+    sagaId: string;
+  }[];
+  sagas: {
+    sagaId: string;
+    type: string;
+    state: string;
+    reason: string | null;
+    outcome: Record<string, unknown> | null;
+    updatedAt: string;
+  }[];
+  normalisation: {
+    normalisationVersionId: string;
+    number: number;
+    keyVersions: Record<string, string>;
+    createdAt: string;
+  } | null;
+}
+
+/** An operator alert (notification service), e.g. a hub's quarantined sheets (Scenario 16). */
+export interface OpsAlert {
+  id: string;
+  kind: string;
+  hubId: string;
+  batchId: string;
+  status: 'OPEN' | 'RESOLVED';
+  openSheets: number;
+  sheets: {
+    sheetId: string;
+    scanNo: number;
+    sheetKey: string;
+    reason: string;
+    quarantinedAt: string;
+    resolvedAt: string | null;
+  }[];
+  openedAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+  acknowledgedBy: string | null;
+  acknowledgedAt: string | null;
+}
