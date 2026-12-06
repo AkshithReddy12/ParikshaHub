@@ -3,6 +3,7 @@ import { ApiError, describeError, toApiError } from './api';
 import { tokenFrom } from './qr';
 import { MENU, ROLES, isRole } from './roles';
 import { readSession } from './session';
+import type { AllocationRun, CardProgress } from './types';
 
 const TOKEN = 'a'.repeat(40) + '-_9';
 
@@ -162,5 +163,112 @@ describe('centre cancellation request', () => {
     expect(listed(['S1'])).toBe('S1');
     expect(listed(['S1', 'S3'])).toBe('S1 and S3');
     expect(listed(['S1', 'S2', 'S3'])).toBe('S1, S2 and S3');
+  });
+});
+
+describe('controller helpers', () => {
+  const run = (over: Partial<AllocationRun>): AllocationRun => ({
+    runId: crypto.randomUUID(),
+    examId: 'EXAM-2026',
+    runNo: 1,
+    type: 'BASE',
+    status: 'FINALISED',
+    parentRunId: null,
+    verifyOf: null,
+    snapshotHash: null,
+    algorithmVersion: 'base-1',
+    resultHash: null,
+    total: 10,
+    written: 10,
+    allocated: 10,
+    exceptions: 0,
+    summary: null,
+    published: true,
+    error: null,
+    createdAt: '2026-12-06T10:00:00Z',
+    computedAt: null,
+    finalisedAt: null,
+    ...over,
+  });
+
+  it('names each kind of run', async () => {
+    const { runKind } = await import('./controller');
+    expect(runKind(run({}))).toBe('Base run');
+    expect(runKind(run({ verifyOf: 'x' }))).toBe('Verification');
+    expect(runKind(run({ type: 'DELTA', algorithmVersion: 'resolve-1' }))).toBe(
+      'Exception resolution',
+    );
+    expect(runKind(run({ type: 'DELTA', algorithmVersion: 'relocate-1' }))).toBe('Relocation');
+  });
+
+  it('offers the runs allocation would accept', async () => {
+    const { runsToStart } = await import('./controller');
+    const none = { base: false, resolve: false, relocate: false, verify: false };
+    expect(runsToStart([])).toEqual({ ...none, base: true });
+    // A failed base run does not count: the exam can be run again.
+    expect(runsToStart([run({ status: 'FAILED' })])).toEqual({ ...none, base: true });
+    expect(runsToStart([run({ status: 'COMPUTED' })])).toEqual(none);
+    const finalised = run({});
+    expect(runsToStart([finalised])).toEqual({
+      base: false,
+      resolve: true,
+      relocate: true,
+      verify: true,
+    });
+    // A delta run waiting for approval blocks another resolution run; a verification never does.
+    const open = run({ type: 'DELTA', algorithmVersion: 'resolve-1', status: 'COMPUTED' });
+    expect(runsToStart([open, finalised]).resolve).toBe(false);
+    const verify = run({ verifyOf: finalised.runId, status: 'COMPUTED' });
+    expect(runsToStart([verify, finalised]).resolve).toBe(true);
+  });
+
+  it('reads progress, approval and discards', async () => {
+    const { awaitsApproval, runProgress, runStatusText } = await import('./controller');
+    expect(runProgress(run({ status: 'QUEUED', total: null, written: 0 }))).toBe(
+      'Waiting for a worker',
+    );
+    expect(runProgress(run({ status: 'RUNNING', total: null, written: 0 }))).toBe(
+      'Freezing the input',
+    );
+    expect(runProgress(run({ status: 'RUNNING', total: 4_000, written: 1_000 }))).toBe(
+      '1,000 of 4,000 (25%)',
+    );
+    expect(awaitsApproval(run({ status: 'COMPUTED' }))).toBe(true);
+    expect(awaitsApproval(run({ status: 'COMPUTED', verifyOf: 'x' }))).toBe(false);
+    expect(runStatusText(run({ status: 'FAILED', error: 'DISCARDED: by someone' }))).toBe(
+      'Discarded',
+    );
+    expect(runStatusText(run({ status: 'FAILED', error: 'RESULT_HASH_MISMATCH' }))).toBe('Failed');
+  });
+
+  it('knows when a card release is still drawing cards', async () => {
+    const { cardsDone } = await import('./controller');
+    const p = (over: Partial<CardProgress>) => ({
+      examId: 'EXAM-2026',
+      releasedAt: '2026-12-06T10:00:00Z',
+      seated: 3,
+      failed: 0,
+      cards: {},
+      ...over,
+    });
+    expect(cardsDone(p({ releasedAt: null }))).toEqual({ ready: 0, working: false, missing: 3 });
+    expect(cardsDone(p({ cards: { READY: 1, QUEUED: 2 } }))).toEqual({
+      ready: 1,
+      working: true,
+      missing: 0,
+    });
+    expect(cardsDone(p({ cards: { READY: 2 }, failed: 1 }))).toEqual({
+      ready: 2,
+      working: false,
+      missing: 0,
+    });
+    // Released, but the jobs not yet made: still working.
+    expect(cardsDone(p({ cards: {} }))).toEqual({ ready: 0, working: true, missing: 3 });
+    // A seated candidate with no card on the way is counted, not waited for: the page stops asking.
+    expect(cardsDone(p({ cards: { READY: 2, SUPERSEDED: 1 } }))).toEqual({
+      ready: 2,
+      working: false,
+      missing: 1,
+    });
   });
 });

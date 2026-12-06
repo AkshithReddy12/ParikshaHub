@@ -4,6 +4,9 @@ import { useAuth } from './auth';
 import type { Role } from './roles';
 import { Layout } from './Layout';
 import { AdmitCard } from './pages/AdmitCard';
+import { AdmitCards } from './pages/AdmitCards';
+import { AllocationRun } from './pages/AllocationRun';
+import { AllocationRuns } from './pages/AllocationRuns';
 import { CancelCentre } from './pages/CancelCentre';
 import { ExamSetup } from './pages/ExamSetup';
 import { Application } from './pages/Application';
@@ -12,6 +15,7 @@ import { Home } from './pages/Home';
 import { Login } from './pages/Login';
 import { Marks } from './pages/Marks';
 import { NotFound } from './pages/NotFound';
+import { Notifications } from './pages/Notifications';
 import { QrCheck } from './pages/QrCheck';
 import { Register } from './pages/Register';
 
@@ -44,6 +48,11 @@ const boardAdmin = (page: ReactNode) => (
   <RequireSession roles={['BOARD_ADMIN']}>{page}</RequireSession>
 );
 
+/** The controller's pages; the board administrator reads them (the services allow writes to the controller only). */
+const staff = (page: ReactNode) => (
+  <RequireSession roles={['CONTROLLER', 'BOARD_ADMIN']}>{page}</RequireSession>
+);
+
 export function App() {
   return (
     <Routes>
@@ -66,6 +75,10 @@ export function App() {
         <Route path="/me/marks" element={candidate(<Marks />)} />
         <Route path="/admin/catalog" element={boardAdmin(<ExamSetup />)} />
         <Route path="/admin/centres" element={boardAdmin(<CancelCentre />)} />
+        <Route path="/admin/allocation" element={staff(<AllocationRuns />)} />
+        <Route path="/admin/allocation/runs/:runId" element={staff(<AllocationRun />)} />
+        <Route path="/admin/admit-cards" element={staff(<AdmitCards />)} />
+        <Route path="/admin/notifications" element={staff(<Notifications />)} />
         <Route path="*" element={<NotFound />} />
       </Route>
     </Routes>

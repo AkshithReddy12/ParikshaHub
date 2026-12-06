@@ -42,7 +42,10 @@ are being added in turn; the rest show as "coming soon". A candidate can apply (
 straight to the object store), pay the fee at the simulated gateway and come back to a paid fee, change the photo,
 and download and check the admit card once a seat is allocated, and see their marks. The board administrator
 (`demo.board_admin`) sets up the exam (centres and seats per shift, shift times, nearby districts, districts) and
-cancels a centre or some of its shifts. To work on it with live reload, run the stack and
+cancels a centre or some of its shifts. The exam controller (`demo.controller`) starts allocation runs and approves or
+discards them (with each run's summary and who moves), seats the exceptions, verifies the base run, releases admit
+cards and follows their progress, and looks up a candidate's notifications; the board administrator reads these
+pages. To work on it with live reload, run the stack and
 `pnpm --filter @ph/web dev` (http://localhost:5173, API calls go to :8080).
 
 ```sh
