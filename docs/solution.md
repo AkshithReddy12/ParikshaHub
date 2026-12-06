@@ -424,7 +424,9 @@ _TODO — updated as each scenario lands._
   photo, seat or application version does. `cardReissue` in the response says whether the candidate holds a seat, not
   whether a card was already made (before the release the first card simply uses the new photo). The candidate is not
   notified yet (notification is a later scenario). The public QR check answers from Postgres behind a 10-second Redis
-  cache that the projection drops on every change; card status and results in public-read come later.
+  cache that the projection drops on every change; card status and results in public-read come later. Its limit of 30
+  checks a minute per client address would throttle gate staff scanning behind one shared address; a real deployment
+  would give invigilators the authenticated scan (FR-CARD-011, not built) or raise the limit for known addresses.
 - Scanning: sized from a 40-sheet sample, not a 9 lakh upload (operations.md §4). Recognition is simulated: the
   simulated scanner writes the marks into the PNG, and the worker checks the image is whole and reads them; real
   optical mark recognition, manual review of unreadable sheets (FR-SCAN-006), attendance and `MISSING_SHEET_SUSPECTED`

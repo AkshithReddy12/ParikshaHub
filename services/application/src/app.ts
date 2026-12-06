@@ -206,19 +206,18 @@ export function buildApplication(deps: ApplicationDeps): Express {
   };
 
   /**
-   * The photo cutoff (D-08): `photo_cutoff_hours` before the candidate's shift starts. Null until the candidate has a
-   * seat and its shift time is known; until then there is no cutoff to enforce.
+   * The photo cutoff (D-08): `photo_cutoff_hours` before the candidate's shift starts. `at` is null for a candidate
+   * without a seat (no cutoff yet); a seated candidate whose shift time has not been projected yet is `known: false`.
    */
   const photoCutoff = async (
     tx: Tx,
     candidateId: string,
     window: WindowRow | undefined,
-  ): Promise<Date | null> => {
-    if (!window) return null;
-    const [shift] = await tx
+  ): Promise<{ at: Date | null; known: boolean }> => {
+    const [seat] = await tx
       .select({ startsAt: shiftStart.startsAt })
       .from(candidateSeat)
-      .innerJoin(shiftStart, eq(shiftStart.centreShiftId, candidateSeat.centreShiftId))
+      .leftJoin(shiftStart, eq(shiftStart.centreShiftId, candidateSeat.centreShiftId))
       .where(
         and(
           eq(candidateSeat.candidateId, candidateId),
@@ -226,7 +225,13 @@ export function buildApplication(deps: ApplicationDeps): Express {
           eq(candidateSeat.active, true),
         ),
       );
-    return shift ? new Date(shift.startsAt.getTime() - window.photoCutoffHours * 3_600_000) : null;
+    if (!seat) return { at: null, known: true }; // no seat: no shift, so no cutoff yet
+    // Seated, but the shift's start time has not arrived (projection lag): the cutoff cannot be checked.
+    if (!seat.startsAt || !window) return { at: null, known: false };
+    return {
+      at: new Date(seat.startsAt.getTime() - window.photoCutoffHours * 3_600_000),
+      known: true,
+    };
   };
 
   /** Refuses a photo change at or after the cutoff, on the platform clock at commit time (FR-APP-008). */
@@ -236,8 +241,16 @@ export function buildApplication(deps: ApplicationDeps): Express {
     window: WindowRow | undefined,
   ) => {
     const cutoff = await photoCutoff(tx, candidateId, window);
-    if (cutoff && clock.nowMs() >= cutoff.getTime()) throw cutoffPassed(cutoff);
-    return cutoff;
+    // Never treat "not known yet" as "no cutoff": that would allow a change up to and during the exam.
+    if (!cutoff.known) {
+      throw new HttpError(
+        503,
+        'CUTOFF_UNKNOWN',
+        'Your exam shift time is not available yet; try again in a few minutes',
+      );
+    }
+    if (cutoff.at && clock.nowMs() >= cutoff.at.getTime()) throw cutoffPassed(cutoff.at);
+    return cutoff.at;
   };
 
   const ownApplication = (tx: Tx, candidateId: string) =>
@@ -313,7 +326,7 @@ export function buildApplication(deps: ApplicationDeps): Express {
         const [row] = await ownApplication(db, candidateId);
         if (!row) throw notFound();
         const window = await getWindow();
-        res.json(view(row, window, await photoCutoff(db, candidateId, window)));
+        res.json(view(row, window, (await photoCutoff(db, candidateId, window)).at));
       });
 
       app.post('/me/application', authenticated, ...jsonBody, async (req, res) => {
@@ -454,7 +467,7 @@ export function buildApplication(deps: ApplicationDeps): Express {
               deps.logger.info({ applicationId }, 'application submitted');
               return {
                 statusCode: 201,
-                body: view(row!, window, await photoCutoff(tx, candidateId, window)),
+                body: view(row!, window, (await photoCutoff(tx, candidateId, window)).at),
               };
             },
           ),

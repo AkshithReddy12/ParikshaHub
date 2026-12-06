@@ -170,6 +170,7 @@ paths:
         '409': { description: 'Not submitted (NOT_SUBMITTED)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '423': { description: 'The photo cutoff has passed (PHOTO_CUTOFF_PASSED)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: 'Seated, but the shift time is not known here yet (CUTOFF_UNKNOWN); retry shortly', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /me/uploads:
     post:
       tags: [Documents]

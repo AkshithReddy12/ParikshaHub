@@ -51,6 +51,8 @@ export interface ReleaseDeps {
   readonly bulkQueue?: string;
   /** The priority queue's name; tests use their own. */
   readonly priorityQueue?: string;
+  /** Called inside each batch's transaction, before it commits (tests hold a batch here to race it). */
+  readonly beforeBatchCommit?: () => Promise<void>;
 }
 
 const RELEASE_BATCH = 5_000;
@@ -141,17 +143,28 @@ export async function releaseCards(
           rows.map((r) => qrTokenHash(qrToken(deps.qrSecret, r.candidate_id, r.version))),
         ],
       );
+      // A first card is bulk work. A later version (a reissue whose new venue was not known yet) stays a reissue and
+      // goes on the priority queue (FR-CARD-008).
+      const priorities = rows.map((r) => (r.version > 1 ? 'PRIORITY' : 'BULK'));
       await client.query(
         `INSERT INTO card_job (candidate_id, card_version, priority, status)
-         SELECT u.candidate_id, u.version, 'BULK', 'QUEUED'
-           FROM unnest($1::uuid[], $2::int[]) AS u(candidate_id, version)`,
-        [ids, versions],
+         SELECT u.candidate_id, u.version, u.priority::job_priority, 'QUEUED'
+           FROM unnest($1::uuid[], $2::int[], $3::text[]) AS u(candidate_id, version, priority)`,
+        [ids, versions, priorities],
       );
-      await deps.outbox.addJobs(
-        outboxTx,
-        deps.bulkQueue ?? QUEUES.bulk,
-        rows.map((r) => generateJob(r.candidate_id, r.version)),
-      );
+      for (const [priority, queue] of [
+        ['PRIORITY', deps.priorityQueue ?? QUEUES.priority],
+        ['BULK', deps.bulkQueue ?? QUEUES.bulk],
+      ] as const) {
+        const jobs = rows.filter((_, i) => priorities[i] === priority);
+        if (jobs.length === 0) continue;
+        await deps.outbox.addJobs(
+          outboxTx,
+          queue,
+          jobs.map((r) => generateJob(r.candidate_id, r.version)),
+        );
+      }
+      await deps.beforeBatchCommit?.();
       return { last: ids.at(-1)!, count: ids.length };
     });
     if (!batch) return queued;
@@ -267,20 +280,23 @@ type Subject = {
  *
  * Nothing happens for a candidate who never had a card (the release, and the gap checker, make the first one) or whose
  * current card already matches: a duplicate or older event changes nothing. The exam's card lock (the one releaseCards
- * takes) is held, so a release batch and a reissue never both create the candidate's next card.
+ * takes) is taken before any card is read, so a release batch and a reissue never both create the candidate's next
+ * card, and a card a release batch commits from the older projection is seen (and superseded) here.
  */
 export async function reissueCard(
   deps: ReissueDeps,
   tx: Tx,
   candidateId: string,
 ): Promise<ReissueOutcome> {
-  const [any] = (
+  // The exam comes from the projection, not from a card: the lock must be taken before looking for cards, or a release
+  // batch committing a card meanwhile (printed from the older projection) would be missed and never reissued.
+  const [candidate] = (
     await tx.execute<{ exam_id: string }>(
-      sql`SELECT exam_id FROM admit_card WHERE candidate_id = ${candidateId} LIMIT 1`,
+      sql`SELECT exam_id FROM card_candidate WHERE candidate_id = ${candidateId}`,
     )
   ).rows;
-  if (!any) return 'NONE';
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`cards:${any.exam_id}`}))`);
+  if (!candidate) return 'NONE'; // no card can exist before the candidate is known
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`cards:${candidate.exam_id}`}))`);
   const [latest] = (
     await tx.execute<LatestCard>(sql`
       SELECT version, exam_id, status, allocation_version, centre_shift_id, photo_version, candidate_version,

@@ -20,7 +20,7 @@ import { Redis } from 'ioredis';
 import { z } from 'zod';
 import { buildPublicRead } from './app.js';
 import { RedisQrCache } from './cache.js';
-import { PROJECTED_EVENTS, project } from './projections.js';
+import { PROJECTED_EVENTS, dropAfterCommit, project } from './projections.js';
 import { tables } from './schema.js';
 
 export const publicReadEnvSchema = baseEnvSchema.and(
@@ -63,6 +63,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     name: 'public-read-consumer',
     logger,
   });
+  const drops = dropAfterCommit(cache);
   const queue = { name: config.PUBLIC_READ_QUEUE, retryDelaysMs: EVENT_RETRY_MS };
   await declareQueue(broker.channel, queue, [
     { exchange: EXCHANGES.events, routingKeys: PROJECTED_EVENTS },
@@ -74,7 +75,8 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     clock,
     logger,
     prefetch: 50,
-    handler: project({ clock, cache }),
+    handler: project({ clock, cache, onChanged: drops.record }),
+    onSettled: drops.onSettled,
   });
 
   const health = new HealthRegistry(logger)

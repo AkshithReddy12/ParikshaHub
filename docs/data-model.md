@@ -1148,7 +1148,7 @@ asking any other service.
 | `sel:{tokenHash}` | `{valid, revision, post, maskedName}` | `ResultRevisionPublished` |
 
 Built so far: the QR check (Scenario 5). `qr:{tokenHash}` is a cache-aside entry (10 s TTL) of the `rm_qr` row, dropped
-by the projection when the token changes; a Redis outage only means every check reads Postgres. Migration
+by the projection when the token changes, in its transaction and again after commit; a Redis outage only means every check reads Postgres. Migration
 `services/public-read/drizzle/0000_public_read.sql`:
 
 ```sql

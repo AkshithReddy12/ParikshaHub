@@ -404,6 +404,20 @@ describe('application (needs the Postgres and object store containers)', () => {
       active: true,
       reason: 'BASE_RUN',
     });
+    // Seated, but the shift's start time has not arrived yet: the cutoff is unknown, so a change is refused (not
+    // treated as "no cutoff", which would allow changes up to and during the exam).
+    const early = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: { purpose: 'PHOTO', contentType: 'image/png', bytes: 20, sha256: sha(png('z')) },
+    });
+    expect(early.statusCode).toBe(503);
+    expect(early.json()).toMatchObject({ error: { code: 'CUTOFF_UNKNOWN' } });
+    expect((await change(photo)).json()).toMatchObject({ error: { code: 'CUTOFF_UNKNOWN' } });
+    expect((await inject(app, { url: '/me/application', headers })).json()).toMatchObject({
+      deadlines: { photoCutoffAt: null },
+    });
     await deliver('CentreShiftConfigured', {
       centreShiftId: 'C001:S1',
       examId: EXAM,

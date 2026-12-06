@@ -15,7 +15,7 @@ import { Redis } from 'ioredis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildPublicRead } from './app.js';
 import { RedisQrCache } from './cache.js';
-import { project } from './projections.js';
+import { dropAfterCommit, project } from './projections.js';
 import { tables } from './schema.js';
 
 const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://localhost:6379';
@@ -153,6 +153,29 @@ describe('public-read: the admit-card QR check (needs the Postgres and Redis con
       [candidateId],
     );
     expect(Number(rows.rows[0]!.n)).toBe(3);
+  });
+
+  it('drops the cached answer again after commit: a check racing the change cannot keep the old answer', async () => {
+    const candidateId = randomUUID();
+    const v1 = card();
+    await ready(candidateId, 1, v1.hash);
+    const drops = dropAfterCommit(cache);
+    const racing = project({ clock, cache, onChanged: drops.record });
+    const envelope = {
+      eventId: randomUUID(),
+      type: 'AdmitCardInvalidated',
+      payload: { candidateId, cardVersion: 1, qrTokenHash: v1.hash, reason: 'SUPERSEDED' },
+      aggregate: { type: 'AdmitCard', id: candidateId, version: 1 },
+    } as unknown as Envelope;
+    await database.db.transaction(async (tx) => {
+      await racing(envelope, { tx, attempt: 1, gap: false });
+      // A check between the in-transaction drop and the commit still reads (and caches) the committed VALID row.
+      expect(await check(v1.token)).toMatchObject({ valid: true });
+    });
+    expect(await check(v1.token)).toMatchObject({ valid: true }); // the stale cached answer
+    drops.onSettled('applied', envelope);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await check(v1.token)).toMatchObject({ valid: false, status: 'SUPERSEDED' });
   });
 
   it('says UNKNOWN for a token it does not know or a malformed one, the same way', async () => {

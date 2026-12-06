@@ -221,37 +221,40 @@ describe('Scenario 5: photo change after the admit card (needs the Postgres, Rab
       version: 1,
     });
 
+  /** A candidate as application and allocation describe them, seated, with a photo and signature uploaded. */
+  async function addCandidate(i: number): Promise<string> {
+    const candidateId = randomUUID();
+    await putImage(`photos/${candidateId}/1.png`, samplePng(240, 300, i));
+    await putImage(`signatures/${candidateId}/1.png`, samplePng(240, 80, i + 1000));
+    await deliver('ApplicationSubmitted', {
+      applicationId: randomUUID(),
+      candidateId,
+      examId: EXAM,
+      rollNo: `R5${String(i).padStart(8, '0')}`,
+      submittedAt: '2026-12-10T10:00:00.000Z',
+      fullName: `Candidate ${i} Rao`,
+      dob: '2001-04-09',
+      gender: 'FEMALE',
+      guardianName: 'Ravi Rao',
+      photoIdType: 'AADHAAR',
+      photoIdLast4: '4321',
+      needsGroundFloor: false,
+      needsScribe: false,
+      photoKey: `photos/${candidateId}/1.png`,
+      photoVersion: 1,
+      signatureKey: `signatures/${candidateId}/1.png`,
+    });
+    await seat(candidateId, 1, `C02${i % 3}:S1`);
+    return candidateId;
+  }
+
   beforeAll(async () => {
     testDb = await createTestDatabase();
     database = createDatabase({ url: testDb.url, tables, maxConnections: 10 });
     await runPlatformMigrations(database);
     await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
     for (let c = 0; c < 3; c++) await venue(`C02${c}`);
-    for (let i = 1; i <= SAMPLE; i++) {
-      const candidateId = randomUUID();
-      await putImage(`photos/${candidateId}/1.png`, samplePng(240, 300, i));
-      await putImage(`signatures/${candidateId}/1.png`, samplePng(240, 80, i + 1000));
-      await deliver('ApplicationSubmitted', {
-        applicationId: randomUUID(),
-        candidateId,
-        examId: EXAM,
-        rollNo: `R5${String(i).padStart(8, '0')}`,
-        submittedAt: '2026-12-10T10:00:00.000Z',
-        fullName: `Candidate ${i} Rao`,
-        dob: '2001-04-09',
-        gender: 'FEMALE',
-        guardianName: 'Ravi Rao',
-        photoIdType: 'AADHAAR',
-        photoIdLast4: '4321',
-        needsGroundFloor: false,
-        needsScribe: false,
-        photoKey: `photos/${candidateId}/1.png`,
-        photoVersion: 1,
-        signatureKey: `signatures/${candidateId}/1.png`,
-      });
-      await seat(candidateId, 1, `C02${i % 3}:S1`);
-      candidates.push(candidateId);
-    }
+    for (let i = 1; i <= SAMPLE; i++) candidates.push(await addCandidate(i));
     // The bulk release order is by candidate id.
     candidates.sort();
     const { channel } = await broker();
@@ -449,6 +452,13 @@ describe('Scenario 5: photo change after the admit card (needs the Postgres, Rab
       status: 'QUEUED',
       centreShiftId: 'C029:S1',
     });
+    // Still a reissue: queued on the priority queue, not behind the bulk run.
+    expect((await jobOf(id, 4))!.priority).toBe('PRIORITY');
+    const [job] = await database.db
+      .select()
+      .from(outbox)
+      .where(and(eq(outbox.eventType, 'GenerateCard'), eq(outbox.aggregateId, `${id}:v4`)));
+    expect(job!.jobQueue).toBe(queues.priority.name);
   });
 
   it('resends a lost reissue job on the priority queue, not behind the bulk run', async () => {
@@ -475,5 +485,39 @@ describe('Scenario 5: photo change after the admit card (needs the Postgres, Rab
         ),
       );
     expect(job!.jobQueue).toBe(queues.priority.name);
+  });
+
+  it('reissues a card that a release batch commits while the photo changes (no card left out of date)', async () => {
+    const id = await addCandidate(SAMPLE + 1);
+    let change: Promise<unknown> | undefined;
+    let changed = false;
+    const lockWaiters = () =>
+      count(
+        "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+      );
+    // The release batch has prepared v1 from photo 1 and holds the exam's card lock; the photo changes meanwhile.
+    const released = await releaseCards(
+      {
+        ...releaseDeps(),
+        beforeBatchCommit: async () => {
+          change ??= newPhoto(id, 2).then(() => (changed = true));
+          // Hold the batch until the change waits for the lock (or, had it not waited, has finished).
+          await vi.waitFor(
+            async () => {
+              if (!changed) expect(await lockWaiters()).toBeGreaterThan(0);
+            },
+            { timeout: 10_000, interval: 20 },
+          );
+        },
+      },
+      EXAM,
+    );
+    expect(released).toBe(1);
+    await change;
+    expect((await cardsOf(id)).map((c) => [c.version, c.status, c.photoVersion])).toEqual([
+      [1, 'SUPERSEDED', 1],
+      [2, 'QUEUED', 2],
+    ]);
+    expect((await jobOf(id, 2))!.priority).toBe('PRIORITY');
   });
 });

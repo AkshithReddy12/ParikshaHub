@@ -204,7 +204,10 @@ card becomes `SUPERSEDED` (`WITHDRAWN` if the seat is gone), its open job `CANCE
 written, and the next version is queued `PRIORITY` on `cards.priority`. card-worker consumes that queue on its own
 channel, so a reissue does not wait behind the bulk backlog. public-read marks the old token invalid and drops its cache
 entry; the public check (`GET /api/v1/public/qr/{token}`) then answers `valid: false`. A seat at a venue admitcard does
-not know yet is superseded at once and carded by the gap checker when the venue arrives. A lost reissue job is resent
+not know yet is superseded at once and carded by the gap checker when the venue arrives, still on `cards.priority`.
+A seated candidate whose shift time application has not projected yet gets 503 `CUTOFF_UNKNOWN` (retry shortly), never
+an unchecked change. A release batch and a reissue take the exam's card lock before reading cards, so a card a batch
+commits from an older photo is superseded by the reissue that waited for it. A lost reissue job is resent
 on `cards.priority`. To see what happened to a candidate: `admit_card` rows by version (`invalid_reason`: `photo
 changed`, `seat changed`, `printed details changed`, `the seat was withdrawn`), `card_job.priority`, and the
 `application.photo` audit log line (before and after keys, user id) with the `photo_version` row.
