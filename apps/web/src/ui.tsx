@@ -54,5 +54,10 @@ export function useAction() {
       setBusy(false);
     }
   };
-  return { busy, error, setError, run };
+  /** A different change (another centre, shift or district): a new key, and no stale error. */
+  const reset = () => {
+    setKey(crypto.randomUUID());
+    setError(null);
+  };
+  return { busy, error, setError, run, reset };
 }
