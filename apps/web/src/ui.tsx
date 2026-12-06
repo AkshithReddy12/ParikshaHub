@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { describeError } from './api';
 import { useAuth } from './auth';
 
@@ -30,4 +30,29 @@ export function Badge({
 
 export function Loading({ what }: { what: string }) {
   return <p className="muted">Loading {what}…</p>;
+}
+
+/**
+ * A write the person starts: busy and error state, and an Idempotency-Key that stays the same across retries of one
+ * change (the server records it only on success) and is renewed once that change is saved.
+ */
+export function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [key, setKey] = useState(() => crypto.randomUUID());
+  const run = async (write: (idempotencyKey: string) => Promise<void>): Promise<boolean> => {
+    setBusy(true);
+    setError(null);
+    try {
+      await write(key);
+      setKey(crypto.randomUUID());
+      return true;
+    } catch (err) {
+      setError(err);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, error, setError, run };
 }

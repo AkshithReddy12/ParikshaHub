@@ -117,3 +117,47 @@ export interface Marks {
     }[];
   }[];
 }
+
+/** Exam setup (catalog) shapes, for the board administrator's screens. */
+export interface District {
+  code: string;
+  name: string;
+}
+
+export interface ProximityPolicy {
+  version: number;
+  policy: Record<string, string[]>;
+}
+
+export interface Shift {
+  id: string;
+  examId: string;
+  startsAt: string;
+  reportingAt: string;
+  gateClosesAt: string;
+  paperId: string;
+}
+
+export interface CentreShift {
+  shiftId: string;
+  generalSeats: number;
+  groundFloorSeats: number;
+  scribeSlots: number;
+  status: 'ACTIVE' | 'CANCELLED';
+  version: number;
+}
+
+export interface Centre {
+  code: string;
+  districtCode: string;
+  name: string;
+  address: string;
+  version: number;
+  shifts: CentreShift[];
+}
+
+export interface CancelResult {
+  centreCode: string;
+  cancelled: string[];
+  alreadyCancelled: string[];
+}
