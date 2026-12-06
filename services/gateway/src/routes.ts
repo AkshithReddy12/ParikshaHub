@@ -9,6 +9,8 @@ export interface UpstreamRoute {
   readonly prefix: string;
   readonly upstream: string | undefined;
   readonly access: Access;
+  /** A tighter per-client limit for this route (requests a minute), on top of the API-wide one. */
+  readonly rateLimitPerMinute?: number;
 }
 
 /**
@@ -55,6 +57,13 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
       }),
     ),
     { prefix: '/me/marks', upstream: config.EVALUATION_URL, access: candidate },
+    // public-read: the admit-card QR check, for anyone (no photo, DOB or ID details; D-07), rate-limited per client
+    {
+      prefix: '/public/qr',
+      upstream: config.PUBLIC_READ_URL,
+      access: 'public',
+      rateLimitPerMinute: config.PUBLIC_CHECK_RATE_LIMIT_PER_MINUTE,
+    },
   ];
 }
 

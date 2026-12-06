@@ -16,7 +16,8 @@ import { and, eq, sql } from 'drizzle-orm';
 import type { Express } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { applyFeeStatus, buildApplication } from './app.js';
-import { application, tables } from './schema.js';
+import { project } from './projections.js';
+import { application, photoVersion, tables } from './schema.js';
 import { seedDemoExam } from './seed.js';
 import { S3Store } from './storage.js';
 
@@ -356,5 +357,160 @@ describe('application (needs the Postgres and object store containers)', () => {
     const res = await submit(headers, form(photo, signature));
     expect(res.statusCode).toBe(423);
     expect(res.json()).toMatchObject({ error: { code: 'WINDOW_CLOSED' } });
+  });
+
+  it('changes the photo after the deadlines until the photo cutoff: new version, audit, one event each (D-08)', async () => {
+    clock.set('2026-12-05T10:00:00Z');
+    const { headers, photo, signature } = await readyCandidate();
+    const submitted = await submit(headers, form(photo, signature));
+    expect(submitted.statusCode).toBe(201);
+    const { applicationId } = submitted.json<{ applicationId: string }>();
+    const [row] = await database.db
+      .select()
+      .from(application)
+      .where(eq(application.id, applicationId));
+    const deliver = (type: string, payload: object) =>
+      database.db.transaction((tx) =>
+        project({ type, payload, aggregate: { version: 1 } } as Envelope, {
+          tx,
+          attempt: 1,
+          gap: false,
+        }),
+      );
+    const change = (uploadId: string, key = randomUUID(), as = headers) =>
+      inject(app, {
+        method: 'PUT',
+        url: '/me/application/photo',
+        headers: { ...as, 'idempotency-key': key },
+        payload: { uploadId },
+      });
+    const changes = () =>
+      database.db
+        .select()
+        .from(outbox)
+        .where(
+          and(eq(outbox.eventType, 'CandidatePhotoChanged'), eq(outbox.aggregateId, applicationId)),
+        );
+
+    // After the correction deadline (25 Jan); the seat and its shift time arrive from allocation and catalog.
+    clock.set('2027-01-30T10:00:00Z');
+    await deliver('AllocationChanged', {
+      candidateId: row!.candidateId,
+      examId: EXAM,
+      allocationVersion: 1,
+      runId: randomUUID(),
+      centreShiftId: 'C001:S1',
+      seatKind: 'GENERAL',
+      active: true,
+      reason: 'BASE_RUN',
+    });
+    // Seated, but the shift's start time has not arrived yet: the cutoff is unknown, so a change is refused (not
+    // treated as "no cutoff", which would allow changes up to and during the exam).
+    const early = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: { purpose: 'PHOTO', contentType: 'image/png', bytes: 20, sha256: sha(png('z')) },
+    });
+    expect(early.statusCode).toBe(503);
+    expect(early.json()).toMatchObject({ error: { code: 'CUTOFF_UNKNOWN' } });
+    expect((await change(photo)).json()).toMatchObject({ error: { code: 'CUTOFF_UNKNOWN' } });
+    expect((await inject(app, { url: '/me/application', headers })).json()).toMatchObject({
+      deadlines: { photoCutoffAt: null },
+    });
+    await deliver('CentreShiftConfigured', {
+      centreShiftId: 'C001:S1',
+      examId: EXAM,
+      centreCode: 'C001',
+      shiftId: 'S1',
+      venue: { name: 'School', address: 'Road', startsAt: '2027-02-14T04:00:00.000Z' },
+      version: 1,
+    });
+    const cutoff = '2027-02-12T04:00:00.000Z';
+    expect((await inject(app, { url: '/me/application', headers })).json()).toMatchObject({
+      photoVersion: 1,
+      deadlines: { photoCutoffAt: cutoff },
+    });
+
+    // Other uploads stay closed; a photo is allowed.
+    const signatureSlot = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: { purpose: 'SIGNATURE', contentType: 'image/png', bytes: 20, sha256: sha(png('x')) },
+    });
+    expect(signatureSlot.statusCode).toBe(423);
+    const second = await upload(headers, 'PHOTO', png(`second ${randomUUID()}`), 'image/png');
+    const key = randomUUID();
+    const changed = await change(second, key);
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json()).toEqual({
+      photoVersion: 2,
+      changed: true,
+      cardReissue: 'QUEUED_PRIORITY',
+      photoCutoffAt: cutoff,
+    });
+    // A retry with the same key: the same answer, no second version.
+    expect((await change(second, key)).json()).toEqual(changed.json());
+    const [event] = await changes();
+    expect(event).toMatchObject({ aggregateType: 'CandidatePhoto', aggregateVersion: 2 });
+    expect(event!.payload).toEqual({
+      applicationId,
+      candidateId: row!.candidateId,
+      examId: EXAM,
+      photoKey: `photos/${applicationId}/v2.png`,
+      photoVersion: 2,
+    });
+    // The same photo again (new key): nothing changes.
+    expect((await change(second)).json()).toMatchObject({
+      photoVersion: 2,
+      changed: false,
+      cardReissue: 'NONE',
+    });
+    expect(await changes()).toHaveLength(1);
+    // Someone else cannot use this upload.
+    expect((await change(second, randomUUID(), candidate())).statusCode).toBe(404);
+
+    // Two quick changes: each gets its own version, and the last one is the photo on record.
+    const [third, fourth] = [
+      await upload(headers, 'PHOTO', png(`third ${randomUUID()}`), 'image/png'),
+      await upload(headers, 'PHOTO', png(`fourth ${randomUUID()}`), 'image/png'),
+    ];
+    const both = await Promise.all([change(third), change(fourth)]);
+    expect(both.map((r) => r.json<{ photoVersion: number }>().photoVersion).sort()).toEqual([3, 4]);
+    expect((await changes()).map((e) => e.aggregateVersion).sort()).toEqual([2, 3, 4]);
+    const history = await database.db
+      .select()
+      .from(photoVersion)
+      .where(eq(photoVersion.applicationId, applicationId))
+      .orderBy(photoVersion.version);
+    expect(history.map((h) => h.version)).toEqual([1, 2, 3, 4]);
+    // Audited: each change records the photo it replaced and who made it.
+    expect(history[1]).toMatchObject({
+      previousKey: `photos/${applicationId}/v1.png`,
+      objectKey: `photos/${applicationId}/v2.png`,
+    });
+    expect(history[3]!.previousKey).toBe(history[2]!.objectKey);
+    expect(history.slice(1).every((h) => h.changedBy)).toBe(true);
+    const [latest] = await database.db
+      .select()
+      .from(application)
+      .where(eq(application.id, applicationId));
+    expect(latest).toMatchObject({ photoVersion: 4, photoKey: history[3]!.objectKey, version: 1 });
+
+    // At the cutoff (48 hours before the shift): refused, both the upload and the change.
+    const late = await upload(headers, 'PHOTO', png(`late ${randomUUID()}`), 'image/png');
+    clock.set(cutoff);
+    const refused = await change(late);
+    expect(refused.statusCode).toBe(423);
+    expect(refused.json()).toMatchObject({ error: { code: 'PHOTO_CUTOFF_PASSED' } });
+    const slot = await inject(app, {
+      method: 'POST',
+      url: '/me/uploads',
+      headers,
+      payload: { purpose: 'PHOTO', contentType: 'image/png', bytes: 20, sha256: sha(png('y')) },
+    });
+    expect(slot.statusCode).toBe(423);
+    expect(await changes()).toHaveLength(3);
   });
 });

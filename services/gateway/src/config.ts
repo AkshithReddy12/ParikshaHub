@@ -27,6 +27,8 @@ export const gatewayEnvSchema = baseEnvSchema
       RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
       /** Login attempts per minute per client address. */
       LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(10),
+      /** Public checks (QR) per minute per client address, against token guessing (NFR-SEC-006). */
+      PUBLIC_CHECK_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(30),
       /** Upstream services. */
       ECHO_URL: url.optional(),
       APPLICATION_URL: url.optional(),
@@ -36,6 +38,7 @@ export const gatewayEnvSchema = baseEnvSchema
       ADMITCARD_URL: url.optional(),
       SCANNING_URL: url.optional(),
       EVALUATION_URL: url.optional(),
+      PUBLIC_READ_URL: url.optional(),
       /** Simulator control APIs, for PUT /test/faults/{simulator}. */
       SIMULATOR_URL_PAYMENT: url.optional(),
       SIMULATOR_URL_SMS: url.optional(),

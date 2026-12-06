@@ -118,9 +118,15 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     brokers.push(b);
     return b;
   };
+  const handle = project({
+    clock,
+    outbox: out,
+    qrSecret: QR_SECRET,
+    priorityQueue: `${run}.cards.priority`,
+  });
   const deliver = (type: string, payload: object, version = 1) =>
     database.db.transaction((tx) =>
-      project({ type, payload, aggregate: { type: 'X', id: randomUUID(), version } } as Envelope, {
+      handle({ type, payload, aggregate: { type: 'X', id: randomUUID(), version } } as Envelope, {
         tx,
         attempt: 1,
         gap: false,
@@ -212,6 +218,12 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     });
   const cardOf = async (candidateId: string) =>
     (await database.db.select().from(admitCard).where(eq(admitCard.candidateId, candidateId)))[0];
+  const cardsOf = (candidateId: string) =>
+    database.db
+      .select()
+      .from(admitCard)
+      .where(eq(admitCard.candidateId, candidateId))
+      .orderBy(admitCard.version);
 
   /** One candidate as allocation and application describe them, with a photo and signature in the upload bucket. */
   async function seatCandidate(i: number, photo = true, centreShiftId = `C01${i % 3}:S1`) {
@@ -556,7 +568,7 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
     expect((await cardOf(early.candidateId))!.status).toBe('READY');
   });
 
-  it('never hands out a card for a seat, name or photo that has since changed (invariant 8, FR-CARD-001A)', async () => {
+  it('never hands out a card for a seat, name or photo that has since changed: it is reissued (invariant 8, FR-CARD-006)', async () => {
     const statusOf = async (c: { identity: Record<string, string> }) => {
       const shown = (await inject(api, { url: '/me/admit-card', headers: c.identity })).json<{
         status: string;
@@ -573,13 +585,17 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
       expect((await statusOf(c!)).shown).toBe('READY');
     }
 
-    // A newer seat: the old card shows SUPERSEDED and is not downloadable.
+    // A newer seat: the old card is superseded at once and the next version queued; nothing to download until drawn.
     await seat(moved!.candidateId, 2, 'C012:S1');
     expect(await statusOf(moved!)).toMatchObject({
-      shown: 'SUPERSEDED',
+      shown: 'QUEUED',
       download: 409,
-      body: { status: 'SUPERSEDED' },
+      body: { status: 'QUEUED' },
     });
+    expect((await cardsOf(moved!.candidateId)).map((c) => c.status)).toEqual([
+      'SUPERSEDED',
+      'QUEUED',
+    ]);
     // The seat withdrawn.
     await seat(moved!.candidateId, 3, null);
     expect(await statusOf(moved!)).toMatchObject({ shown: 'WITHDRAWN', download: 409 });
@@ -597,7 +613,8 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
       .from(cardCandidate)
       .where(eq(cardCandidate.candidateId, renamed!.candidateId));
     expect(subject).toMatchObject({ version: 2, printable: { fullName: 'Corrected Name' } });
-    expect(await statusOf(renamed!)).toMatchObject({ shown: 'SUPERSEDED', download: 409 });
+    expect(await statusOf(renamed!)).toMatchObject({ shown: 'QUEUED', download: 409 });
+    expect((await cardsOf(renamed!.candidateId)).map((c) => c.candidateVersion)).toEqual([1, 2]);
 
     // A new photo.
     await deliver('CandidatePhotoChanged', {
@@ -606,7 +623,8 @@ describe('Scenario 4: admit cards (needs the Postgres, RabbitMQ and object store
       photoKey: `photos/${rephotographed!.candidateId}/2.png`,
       photoVersion: 2,
     });
-    expect(await statusOf(rephotographed!)).toMatchObject({ shown: 'SUPERSEDED', download: 409 });
+    expect(await statusOf(rephotographed!)).toMatchObject({ shown: 'QUEUED', download: 409 });
+    expect((await cardsOf(rephotographed!.candidateId)).map((c) => c.photoVersion)).toEqual([1, 2]);
     // Others are untouched.
     expect((await statusOf(candidates[0]!)).shown).toBe('READY');
   });

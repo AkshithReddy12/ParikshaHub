@@ -287,7 +287,10 @@ export function buildGateway(deps: GatewayDeps): Express {
             },
           },
         });
-        app.use(`${API}${route.prefix}`, authorize, proxy);
+        const limits = route.rateLimitPerMinute
+          ? [limiter(`route${route.prefix.replaceAll('/', ':')}`, route.rateLimitPerMinute)]
+          : [];
+        app.use(`${API}${route.prefix}`, ...limits, authorize, proxy);
       }
     },
   );

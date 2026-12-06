@@ -1,6 +1,7 @@
-import { NonRetryableError, type Handler } from '@ph/platform/events';
+import { NonRetryableError, type Envelope, type Handler, type Tx } from '@ph/platform/events';
 import { and, eq, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { reissueCard, type ReissueDeps } from './cards.js';
 import { cardCandidate, cardSeat, cardVenue } from './schema.js';
 
 /**
@@ -69,8 +70,19 @@ function parse<T extends z.ZodType>(schema: T, type: string, payload: unknown): 
   return parsed.data;
 }
 
-/** The admitcard projection handler for `admitcard.events`. Each event carries full state; newer versions win. */
-export const project: Handler = async (envelope, { tx }) => {
+/**
+ * The admitcard projection handler for `admitcard.events`. Each event carries full state; newer versions win. A change
+ * to a candidate's photo, seat or printed data then reissues their card if they have one (Scenario 5, `reissueCard`).
+ */
+export const project =
+  (deps: ReissueDeps): Handler =>
+  async (envelope, { tx }) => {
+    const candidateId = await apply(envelope, tx);
+    if (candidateId) await reissueCard(deps, tx, candidateId);
+  };
+
+/** Applies one event to the projection; returns the candidate whose card may need a reissue. */
+async function apply(envelope: Envelope, tx: Tx): Promise<string | undefined> {
   switch (envelope.type) {
     // Both carry the application's full state; the aggregate version orders them (a correction may arrive first).
     case 'ApplicationSubmitted':
@@ -110,7 +122,7 @@ export const project: Handler = async (envelope, { tx }) => {
           },
           setWhere: sql`${cardCandidate.version} < ${values.version}`,
         });
-      return;
+      return a.candidateId;
     }
     case 'CandidatePhotoChanged': {
       const p = parse(candidatePhotoChanged, envelope.type, envelope.payload);
@@ -132,7 +144,7 @@ export const project: Handler = async (envelope, { tx }) => {
         // Before the application itself: retry until ApplicationSubmitted has been projected.
         if (!known) throw new Error(`photo change for unknown candidate ${p.candidateId}`);
       }
-      return;
+      return p.candidateId;
     }
     case 'AllocationChanged': {
       const a = parse(allocationChanged, envelope.type, envelope.payload);
@@ -152,7 +164,7 @@ export const project: Handler = async (envelope, { tx }) => {
           set: values,
           setWhere: sql`${cardSeat.allocationVersion} < ${values.allocationVersion}`,
         });
-      return;
+      return a.candidateId;
     }
     case 'CentreShiftConfigured': {
       const c = parse(centreShiftConfigured, envelope.type, envelope.payload);
@@ -172,9 +184,9 @@ export const project: Handler = async (envelope, { tx }) => {
           set: values,
           setWhere: sql`${cardVenue.version} < ${values.version}`,
         });
-      return;
+      return undefined;
     }
     default:
       throw new NonRetryableError(`admitcard does not handle ${envelope.type}`);
   }
-};
+}

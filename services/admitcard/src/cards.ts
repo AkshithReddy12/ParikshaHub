@@ -49,6 +49,10 @@ export interface ReleaseDeps {
   readonly qrSecret: string;
   /** The bulk queue's name; tests use their own. */
   readonly bulkQueue?: string;
+  /** The priority queue's name; tests use their own. */
+  readonly priorityQueue?: string;
+  /** Called inside each batch's transaction, before it commits (tests hold a batch here to race it). */
+  readonly beforeBatchCommit?: () => Promise<void>;
 }
 
 const RELEASE_BATCH = 5_000;
@@ -139,17 +143,28 @@ export async function releaseCards(
           rows.map((r) => qrTokenHash(qrToken(deps.qrSecret, r.candidate_id, r.version))),
         ],
       );
+      // A first card is bulk work. A later version (a reissue whose new venue was not known yet) stays a reissue and
+      // goes on the priority queue (FR-CARD-008).
+      const priorities = rows.map((r) => (r.version > 1 ? 'PRIORITY' : 'BULK'));
       await client.query(
         `INSERT INTO card_job (candidate_id, card_version, priority, status)
-         SELECT u.candidate_id, u.version, 'BULK', 'QUEUED'
-           FROM unnest($1::uuid[], $2::int[]) AS u(candidate_id, version)`,
-        [ids, versions],
+         SELECT u.candidate_id, u.version, u.priority::job_priority, 'QUEUED'
+           FROM unnest($1::uuid[], $2::int[], $3::text[]) AS u(candidate_id, version, priority)`,
+        [ids, versions, priorities],
       );
-      await deps.outbox.addJobs(
-        outboxTx,
-        deps.bulkQueue ?? QUEUES.bulk,
-        rows.map((r) => generateJob(r.candidate_id, r.version)),
-      );
+      for (const [priority, queue] of [
+        ['PRIORITY', deps.priorityQueue ?? QUEUES.priority],
+        ['BULK', deps.bulkQueue ?? QUEUES.bulk],
+      ] as const) {
+        const jobs = rows.filter((_, i) => priorities[i] === priority);
+        if (jobs.length === 0) continue;
+        await deps.outbox.addJobs(
+          outboxTx,
+          queue,
+          jobs.map((r) => generateJob(r.candidate_id, r.version)),
+        );
+      }
+      await deps.beforeBatchCommit?.();
       return { last: ids.at(-1)!, count: ids.length };
     });
     if (!batch) return queued;
@@ -195,23 +210,178 @@ export async function reconcileCards(
         candidate_id: string;
         card_version: number;
         sends: number;
+        priority: 'PRIORITY' | 'BULK';
       }>(
         `UPDATE card_job j SET sends = j.sends + 1
            FROM unnest($1::uuid[], $2::int[]) AS u(candidate_id, version)
           WHERE j.candidate_id = u.candidate_id AND j.card_version = u.version
-         RETURNING j.candidate_id, j.card_version, j.sends`,
+         RETURNING j.candidate_id, j.card_version, j.sends, j.priority`,
         [rows.map((r) => r.candidate_id), rows.map((r) => r.version)],
       );
-      await deps.outbox.addJobs(
-        outboxTx,
-        deps.bulkQueue ?? QUEUES.bulk,
-        sent.rows.map((r) => generateJob(r.candidate_id, r.card_version, r.sends)),
-      );
+      // A reissue is resent on the priority queue, so it stays ahead of the bulk run (FR-CARD-008).
+      for (const [priority, queue] of [
+        ['PRIORITY', deps.priorityQueue ?? QUEUES.priority],
+        ['BULK', deps.bulkQueue ?? QUEUES.bulk],
+      ] as const) {
+        const jobs = sent.rows.filter((r) => r.priority === priority);
+        if (jobs.length === 0) continue;
+        await deps.outbox.addJobs(
+          outboxTx,
+          queue,
+          jobs.map((r) => generateJob(r.candidate_id, r.card_version, r.sends)),
+        );
+      }
       return rows.length;
     });
   }
   if (queued || resent) deps.logger.info({ queued, resent }, 'card gaps filled');
   return { queued, resent };
+}
+
+// ------------------------------------------------------------------ Reissue (Scenario 5)
+
+export interface ReissueDeps {
+  readonly clock: Clock;
+  readonly outbox: Outbox;
+  readonly qrSecret: string;
+  /** The priority queue's name; tests use their own. */
+  readonly priorityQueue?: string;
+}
+
+export type ReissueOutcome = 'NONE' | 'QUEUED_PRIORITY' | 'SUPERSEDED' | 'WITHDRAWN';
+
+type LatestCard = {
+  version: number;
+  exam_id: string;
+  status: string;
+  allocation_version: number;
+  centre_shift_id: string;
+  photo_version: number;
+  candidate_version: number;
+  qr_token_hash: Buffer;
+};
+
+type Subject = {
+  photo_version: number;
+  candidate_version: number;
+  active: boolean | null;
+  allocation_version: number | null;
+  centre_shift_id: string | null;
+  venue_known: boolean;
+};
+
+/**
+ * FR-CARD-006 / FR-CARD-007: called by the projections, in the same transaction, after a candidate's photo, seat or
+ * printed data changed. If the candidate's current card no longer matches (another photo version, allocation version,
+ * centre-shift or application version), it is superseded at once (withdrawn when the seat is gone), an
+ * `AdmitCardInvalidated` tells the public QR check, and the next version is queued on the priority queue alone, so
+ * only this candidate's card is drawn again, ahead of the bulk run (FR-CARD-008). A candidate whose card was withdrawn
+ * and who is seated again gets a new card the same way.
+ *
+ * Nothing happens for a candidate who never had a card (the release, and the gap checker, make the first one) or whose
+ * current card already matches: a duplicate or older event changes nothing. The exam's card lock (the one releaseCards
+ * takes) is taken before any card is read, so a release batch and a reissue never both create the candidate's next
+ * card, and a card a release batch commits from the older projection is seen (and superseded) here.
+ */
+export async function reissueCard(
+  deps: ReissueDeps,
+  tx: Tx,
+  candidateId: string,
+): Promise<ReissueOutcome> {
+  // The exam comes from the projection, not from a card: the lock must be taken before looking for cards, or a release
+  // batch committing a card meanwhile (printed from the older projection) would be missed and never reissued.
+  const [candidate] = (
+    await tx.execute<{ exam_id: string }>(
+      sql`SELECT exam_id FROM card_candidate WHERE candidate_id = ${candidateId}`,
+    )
+  ).rows;
+  if (!candidate) return 'NONE'; // no card can exist before the candidate is known
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`cards:${candidate.exam_id}`}))`);
+  const [latest] = (
+    await tx.execute<LatestCard>(sql`
+      SELECT version, exam_id, status, allocation_version, centre_shift_id, photo_version, candidate_version,
+             qr_token_hash
+        FROM admit_card WHERE candidate_id = ${candidateId}
+       ORDER BY version DESC LIMIT 1 FOR UPDATE`)
+  ).rows;
+  const [subject] = (
+    await tx.execute<Subject>(sql`
+      SELECT c.photo_version, c.version AS candidate_version, s.active, s.allocation_version, s.centre_shift_id,
+             EXISTS (SELECT 1 FROM card_venue v WHERE v.centre_shift_id = s.centre_shift_id) AS venue_known
+        FROM card_candidate c
+        LEFT JOIN card_seat s ON s.candidate_id = c.candidate_id
+       WHERE c.candidate_id = ${candidateId}`)
+  ).rows;
+  if (!latest || !subject) return 'NONE';
+  const current = latest.status !== 'SUPERSEDED' && latest.status !== 'WITHDRAWN';
+  const seated = subject.active === true && subject.centre_shift_id !== null;
+  const now = deps.clock.now();
+
+  const invalidate = async (status: 'SUPERSEDED' | 'WITHDRAWN', reason: string, by?: number) => {
+    await tx.execute(sql`
+      UPDATE admit_card SET status = ${status}, invalidated_at = ${now}, invalid_reason = ${reason}
+       WHERE candidate_id = ${candidateId} AND version = ${latest.version}`);
+    // Its job, if still open, will never finish: the worker skips a superseded card.
+    await tx.execute(sql`
+      UPDATE card_job SET status = 'CANCELLED', done_at = ${now}
+       WHERE candidate_id = ${candidateId} AND card_version = ${latest.version} AND status = 'QUEUED'`);
+    await deps.outbox.add(tx, {
+      type: 'AdmitCardInvalidated',
+      schemaVersion: '1.0',
+      aggregate: { type: 'AdmitCard', id: candidateId, version: latest.version },
+      payload: {
+        candidateId,
+        cardVersion: latest.version,
+        qrTokenHash: latest.qr_token_hash.toString('hex'),
+        reason: status,
+        ...(by ? { supersededBy: by } : {}),
+      },
+    });
+  };
+
+  if (!seated) {
+    if (!current) return 'NONE';
+    await invalidate('WITHDRAWN', 'the seat was withdrawn');
+    return 'WITHDRAWN';
+  }
+  if (
+    current &&
+    latest.allocation_version === subject.allocation_version &&
+    latest.centre_shift_id === subject.centre_shift_id &&
+    latest.photo_version === subject.photo_version &&
+    latest.candidate_version === subject.candidate_version
+  ) {
+    return 'NONE';
+  }
+  const next = latest.version + 1;
+  // A venue not projected yet: supersede now, and the gap checker queues the card once the venue arrives.
+  const queue = subject.venue_known;
+  if (current) {
+    const changed = [
+      latest.photo_version !== subject.photo_version && 'photo',
+      (latest.allocation_version !== subject.allocation_version ||
+        latest.centre_shift_id !== subject.centre_shift_id) &&
+        'seat',
+      latest.candidate_version !== subject.candidate_version && 'printed details',
+    ].filter(Boolean);
+    await invalidate('SUPERSEDED', `${changed.join(', ')} changed`, queue ? next : undefined);
+  }
+  if (!queue) return 'SUPERSEDED';
+  await tx.execute(sql`
+    INSERT INTO admit_card (candidate_id, version, exam_id, status, allocation_version, centre_shift_id,
+                            photo_version, candidate_version, qr_token_hash, queued_at)
+    VALUES (${candidateId}, ${next}, ${latest.exam_id}, 'QUEUED', ${subject.allocation_version},
+            ${subject.centre_shift_id}, ${subject.photo_version}, ${subject.candidate_version},
+            ${qrTokenHash(qrToken(deps.qrSecret, candidateId, next))}, ${now})`);
+  await tx.execute(sql`
+    INSERT INTO card_job (candidate_id, card_version, priority, status)
+    VALUES (${candidateId}, ${next}, 'PRIORITY', 'QUEUED')`);
+  await deps.outbox.addJob(
+    tx,
+    deps.priorityQueue ?? QUEUES.priority,
+    generateJob(candidateId, next),
+  );
+  return 'QUEUED_PRIORITY';
 }
 
 // ------------------------------------------------------------------ card-worker

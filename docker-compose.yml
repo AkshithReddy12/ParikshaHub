@@ -117,6 +117,7 @@ services:
       ADMITCARD_URL: http://admitcard:3008
       SCANNING_URL: http://scanning:3010
       EVALUATION_URL: http://evaluation:3012
+      PUBLIC_READ_URL: http://public-read:3014
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
@@ -354,6 +355,22 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3013/readyz || exit 1"]
+
+  # Public read models: the admit-card QR check, fed by AdmitCardReady and AdmitCardInvalidated (Redis cache + own DB).
+  public-read:
+    <<: *app
+    environment:
+      <<: *app-env
+      PH_COMPONENTS: public-read
+      PORT: 3014
+      DATABASE_URL_PUBLIC_READ: postgres://ph_public_read:ph_public_read_local_only@postgres:5432/ph_public_read
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3014/readyz || exit 1"]
 
   # Stand-in payment gateway with fault switches (PUT /api/v1/test/faults/payment). The candidate's browser opens its
   # checkout page, so it is published on this machine.

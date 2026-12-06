@@ -132,8 +132,14 @@ paths:
       tags: [Candidate]
       summary: Replace my photo (allowed until the photo cutoff, D-08)
       description: |
-        Two steps: request an upload URL with `POST /me/uploads`, upload, then call this with the upload id.
-        Supersedes an existing admit card and regenerates only mine on the priority queue.
+        Two steps: request an upload URL with `POST /me/uploads` (open for a photo after the application window, until
+        the cutoff, once the application is submitted), upload, then call this with the upload id. The file is checked
+        like the original (size, SHA-256, type by content). Each change adds the next photo version, audited with the
+        key it replaced and who replaced it, and emits `CandidatePhotoChanged`; the admit-card service then supersedes
+        my current card at once and regenerates only mine on the priority queue. The photo already on record again
+        changes nothing (`changed: false`). The cutoff is `photo_cutoff_hours` (48) before my shift starts, on the
+        platform clock at commit; it is shown as `deadlines.photoCutoffAt` once I have a seat (null before: no cutoff
+        yet). Two quick changes each get their own version; the last one is on record.
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
         required: true
@@ -151,11 +157,20 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [photoVersion, changed, cardReissue, photoCutoffAt]
                 properties:
                   photoVersion: { type: integer }
-                  cardReissue: { type: string, enum: [NONE, QUEUED_PRIORITY] }
+                  changed: { type: boolean, description: false when this photo was already the one on record }
+                  cardReissue:
+                    type: string
+                    enum: [NONE, QUEUED_PRIORITY]
+                    description: QUEUED_PRIORITY when the photo changed and I hold a seat (my card, if made, is redrawn first)
+                  photoCutoffAt: { type: [string, 'null'], format: date-time }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'Not submitted (NOT_SUBMITTED)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '422': { $ref: '#/components/responses/Unprocessable' }
-        '423': { $ref: '#/components/responses/WindowClosed' }
+        '423': { description: 'The photo cutoff has passed (PHOTO_CUTOFF_PASSED)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: 'Seated, but the shift time is not known here yet (CUTOFF_UNKNOWN); retry shortly', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /me/uploads:
     post:
       tags: [Documents]
@@ -260,8 +275,9 @@ paths:
     get:
       tags: [Admit card]
       summary: >-
-        My card status and approximate queue position. A card printed for an older seat, application or photo is shown
-        as SUPERSEDED (WITHDRAWN when the seat is gone) and cannot be downloaded
+        My current card's status and approximate queue position. A change of photo, seat or printed details supersedes
+        the card at once and queues the next version on the priority queue (Scenario 5); a withdrawn seat shows
+        WITHDRAWN. Only a READY card that matches my current seat, application and photo can be downloaded
       responses:
         '200': { description: 'OK', content: { application/json: { schema: { $ref: '#/components/schemas/CardStatus' } } } }
   /me/admit-card/download:
@@ -325,8 +341,14 @@ paths:
     get:
       tags: [Public]
       summary: Anyone can check an admit card QR (no photo, no DOB, no ID details; D-07)
+      description: |
+        Served by public-read from its own read model (fed by AdmitCardReady and AdmitCardInvalidated), never by asking
+        admitcard. A superseded or withdrawn card answers `valid: false` within 60 seconds of the change (FR-CARD-007).
+        An unknown or malformed token answers `{valid: false, status: UNKNOWN}`. Rate-limited per client address
+        (`PUBLIC_CHECK_RATE_LIMIT_PER_MINUTE`, 30) on top of the API-wide limit.
       security: []
-      parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string }, description: 'The token, with or without its PHCARD1: prefix' }
       responses:
         '200': { description: 'Result', content: { application/json: { schema: { $ref: '#/components/schemas/QrCheck' } } } }
         '429': { $ref: '#/components/responses/TooManyRequests' }
@@ -1491,6 +1513,7 @@ components:
         centre: { type: string }
         shift: { type: string }
         updatedAt: { type: string, format: date-time }
+        qrToken: { type: string, description: 'The token in my READY card''s QR code (the card shows it as PHCARD1:{token}), for GET /public/qr/{token}' }
     QrCheck:
       type: object
       required: [valid]

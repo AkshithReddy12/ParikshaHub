@@ -398,7 +398,8 @@ _TODO — updated as each scenario lands._
 | 2 | Base allocation run: capacity, accessibility first, same result twice, resumable; exceptions resolved | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks, resolution order), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly, resolution run, runs that fail or are discarded), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
 | 3 | | not started | | |
 | 4 | Card worker killed halfway: no card missing, none generated twice | done | `services/admitcard/src/admitcard.int.test.ts` (worker killed at the 15th of 30 cards, duplicate job, lost job resent by the gap checker, own card only, bad photo), `services/admitcard/src/render.test.ts` (deterministic PDF, QR token), `tests/e2e/scenario4-cards.e2e.test.ts` (whole stack) | — |
-| 5–6 | | not started | | |
+| 5 | Photo changed after the card: only that card regenerated, on the priority queue ahead of the bulk run; the old card invalid in the public QR check within 60 s | done | `services/application/src/application.int.test.ts` (change after the deadlines, cutoff from the shift start, retry with the same key, same photo again, two quick changes, audit rows, refusal at the cutoff), `services/admitcard/src/reissue.int.test.ts` (30 cards: two photos changed mid-release redrawn while 19 bulk cards still waited; repeated and older events; reallocation, withdrawal, reseat, unknown venue; lost reissue resent on the priority queue), `services/public-read/src/public-read.int.test.ts` (FR-CARD-010 fields only, events in any order, Redis down), `tests/e2e/scenario5-photo.e2e.test.ts` (whole stack) | — |
+| 6 | | not started | | |
 | 7 | Upload breaks and resumes; batch uploaded twice: sheets = manifest, no duplicate sheet or scoring job | done | `services/scanning/src/scanning.int.test.ts` (upload cut and resumed, batch twice under the same and a new id, another image for a sheet, wrong checksums and another hub, ingest worker killed halfway, duplicate job, corrupt image quarantined), `services/scanning/src/omr.test.ts`, `tests/e2e/scenario7-scanning.e2e.test.ts` (whole stack) | — |
 | 8–9 | | not started | | |
 | 10 | Revised key (3 answers changed, 1 dropped): the shift re-scored once against the new version, normalisation recomputed, each candidate's explanation lists the 4 questions and the mark change | done | `services/evaluation/src/scoring.test.ts` (marking rules, changed questions, normalisation arithmetic against hand-worked and floating-point values), `services/evaluation/src/evaluation.int.test.ts` (3 shifts of 30 sheets: provisional keys published together, revision of one shift with the scoring worker killed halfway, duplicate chunk job, normalisation versions, every S1 candidate's explanation, a late sheet, refusals), `tests/e2e/scenario10-keys.e2e.test.ts` (whole stack: hub upload → ingest → evaluation → scoring-worker) | — |
@@ -414,10 +415,18 @@ _TODO — updated as each scenario lands._
 - The run holds the whole snapshot in memory: 463 MB peak for 9 lakh candidates locally (heap capped at 512 MB in the
   768 MB workers budget). Not yet measured on the demo instance.
 - Admit cards: sized from a 30-card sample, not a 9 lakh run (operations.md §3). The PDF uses the standard Helvetica
-  font, so only printable ASCII appears; any other character prints as `?` (a Unicode font is a later step). No
-  reissue on a photo change or reallocation yet (Scenario 5), no queue position (Scenario 6), no public QR check or
-  invigilator scan: an out-of-date card is withheld (shown `SUPERSEDED`) but not yet replaced. A card whose photo is
-  unreadable ends `FAILED` and waits for a new photo.
+  font, so only printable ASCII appears; any other character prints as `?` (a Unicode font is a later step). No queue
+  position (Scenario 6) and no invigilator scan (FR-CARD-011) yet. A card whose photo is unreadable ends `FAILED` and
+  is redrawn when a new photo arrives.
+- Photo change and reissue (Scenario 5): the new photo is checked like the original (size, SHA-256, type by content);
+  there is no face detection ("face present" in Section 5.2). A change of venue details or shift time
+  (`CentreShiftConfigured`) does not reissue the cards already printed for that centre-shift; only a candidate's own
+  photo, seat or application version does. `cardReissue` in the response says whether the candidate holds a seat, not
+  whether a card was already made (before the release the first card simply uses the new photo). The candidate is not
+  notified yet (notification is a later scenario). The public QR check answers from Postgres behind a 10-second Redis
+  cache that the projection drops on every change; card status and results in public-read come later. Its limit of 30
+  checks a minute per client address would throttle gate staff scanning behind one shared address; a real deployment
+  would give invigilators the authenticated scan (FR-CARD-011, not built) or raise the limit for known addresses.
 - Scanning: sized from a 40-sheet sample, not a 9 lakh upload (operations.md §4). Recognition is simulated: the
   simulated scanner writes the marks into the PNG, and the worker checks the image is whole and reads them; real
   optical mark recognition, manual review of unreadable sheets (FR-SCAN-006), attendance and `MISSING_SHEET_SUSPECTED`

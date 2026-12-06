@@ -24,8 +24,10 @@ import {
   applicationDocument,
   applicationWindow,
   candidateApplication,
+  candidateSeat,
   documentType,
   photoVersion,
+  shiftStart,
   upload,
   type tables,
 } from './schema.js';
@@ -34,6 +36,7 @@ import { sniffContentType, type ObjectStore } from './storage.js';
 export type ApplicationDb = NodePgDatabase<typeof tables>;
 
 export const APPLICATION_SUBMITTED = 'ApplicationSubmitted';
+export const CANDIDATE_PHOTO_CHANGED = 'CandidatePhotoChanged';
 const MAX_BYTES = 2 * 1024 * 1024;
 const UPLOAD_TTL_SECONDS = 15 * 60;
 
@@ -102,9 +105,17 @@ const uploadInput = z
 
 const attachInput = z.object({ docType: code, uploadId: z.uuid() });
 
+const photoInput = z.object({ uploadId: z.uuid() });
+
 // ------------------------------------------------------------------ Helpers
 
 const windowClosed = (what: string) => new HttpError(423, 'WINDOW_CLOSED', `${what} is closed`);
+const cutoffPassed = (cutoff: Date) =>
+  new HttpError(
+    423,
+    'PHOTO_CUTOFF_PASSED',
+    `Photo changes closed at ${cutoff.toISOString()}, before your exam shift`,
+  );
 const unprocessable = (codeName: string, message: string, details?: object[]) =>
   new HttpError(422, codeName, message, details);
 
@@ -135,7 +146,7 @@ function objectKey(
 type ApplicationRow = typeof application.$inferSelect;
 type WindowRow = typeof applicationWindow.$inferSelect;
 
-function view(row: ApplicationRow, window: WindowRow | undefined) {
+function view(row: ApplicationRow, window: WindowRow | undefined, photoCutoffAt: Date | null) {
   return {
     applicationId: row.id,
     rollNo: row.rollNo,
@@ -156,8 +167,8 @@ function view(row: ApplicationRow, window: WindowRow | undefined) {
     deadlines: {
       closesAt: window?.closesAt.toISOString() ?? null,
       correctionClosesAt: window?.correctionClosesAt.toISOString() ?? null,
-      // Depends on the candidate's shift, known after allocation.
-      photoCutoffAt: null,
+      // Depends on the candidate's shift, known after allocation (D-08).
+      photoCutoffAt: photoCutoffAt?.toISOString() ?? null,
     },
     feeStatus: row.feeStatus,
   };
@@ -193,6 +204,60 @@ export function buildApplication(deps: ApplicationDeps): Express {
     }
     return window;
   };
+
+  /**
+   * The photo cutoff (D-08): `photo_cutoff_hours` before the candidate's shift starts. `at` is null for a candidate
+   * without a seat (no cutoff yet); a seated candidate whose shift time has not been projected yet is `known: false`.
+   */
+  const photoCutoff = async (
+    tx: Tx,
+    candidateId: string,
+    window: WindowRow | undefined,
+  ): Promise<{ at: Date | null; known: boolean }> => {
+    const [seat] = await tx
+      .select({ startsAt: shiftStart.startsAt })
+      .from(candidateSeat)
+      .leftJoin(shiftStart, eq(shiftStart.centreShiftId, candidateSeat.centreShiftId))
+      .where(
+        and(
+          eq(candidateSeat.candidateId, candidateId),
+          eq(candidateSeat.examId, examId),
+          eq(candidateSeat.active, true),
+        ),
+      );
+    if (!seat) return { at: null, known: true }; // no seat: no shift, so no cutoff yet
+    // Seated, but the shift's start time has not arrived (projection lag): the cutoff cannot be checked.
+    if (!seat.startsAt || !window) return { at: null, known: false };
+    return {
+      at: new Date(seat.startsAt.getTime() - window.photoCutoffHours * 3_600_000),
+      known: true,
+    };
+  };
+
+  /** Refuses a photo change at or after the cutoff, on the platform clock at commit time (FR-APP-008). */
+  const requireBeforeCutoff = async (
+    tx: Tx,
+    candidateId: string,
+    window: WindowRow | undefined,
+  ) => {
+    const cutoff = await photoCutoff(tx, candidateId, window);
+    // Never treat "not known yet" as "no cutoff": that would allow a change up to and during the exam.
+    if (!cutoff.known) {
+      throw new HttpError(
+        503,
+        'CUTOFF_UNKNOWN',
+        'Your exam shift time is not available yet; try again in a few minutes',
+      );
+    }
+    if (cutoff.at && clock.nowMs() >= cutoff.at.getTime()) throw cutoffPassed(cutoff.at);
+    return cutoff.at;
+  };
+
+  const ownApplication = (tx: Tx, candidateId: string) =>
+    tx
+      .select()
+      .from(application)
+      .where(and(eq(application.examId, examId), eq(application.candidateId, candidateId)));
 
   /** The application id for this candidate and exam, created on first use. */
   const applicationIdFor = async (tx: Tx, candidateId: string): Promise<string> => {
@@ -258,12 +323,10 @@ export function buildApplication(deps: ApplicationDeps): Express {
       // ------------------------------------------------------------ My application
       app.get('/me/application', authenticated, async (req, res) => {
         const candidateId = candidateOf(req);
-        const [row] = await db
-          .select()
-          .from(application)
-          .where(and(eq(application.examId, examId), eq(application.candidateId, candidateId)));
+        const [row] = await ownApplication(db, candidateId);
         if (!row) throw notFound();
-        res.json(view(row, await getWindow()));
+        const window = await getWindow();
+        res.json(view(row, window, (await photoCutoff(db, candidateId, window)).at));
       });
 
       app.post('/me/application', authenticated, ...jsonBody, async (req, res) => {
@@ -402,7 +465,102 @@ export function buildApplication(deps: ApplicationDeps): Express {
                 },
               });
               deps.logger.info({ applicationId }, 'application submitted');
-              return { statusCode: 201, body: view(row!, window) };
+              return {
+                statusCode: 201,
+                body: view(row!, window, (await photoCutoff(tx, candidateId, window)).at),
+              };
+            },
+          ),
+        );
+        deps.onCommitted?.();
+        res.status(result.statusCode).json(result.body);
+      });
+
+      // ------------------------------------------------------------ Photo change (Section 5.2, D-08)
+      app.put('/me/application/photo', authenticated, ...jsonBody, async (req, res) => {
+        const candidateId = candidateOf(req);
+        const { userId } = req.identity as Identity;
+        const key = requireIdempotencyKey(req.get('idempotency-key'));
+        const input = photoInput.parse(req.body);
+        const result = await db.transaction((tx) =>
+          idempotent(
+            tx,
+            { scope: `photo:${candidateId}`, key, request: req.body, clock },
+            async () => {
+              // The row lock orders two quick changes: each gets its own version, the last one wins.
+              const [row] = await ownApplication(tx, candidateId).for('update');
+              if (!row) throw notFound();
+              if (row.status !== 'SUBMITTED') {
+                throw new HttpError(409, 'NOT_SUBMITTED', 'Submit your application first');
+              }
+              const window = await getWindow(tx);
+              const cutoff = await requireBeforeCutoff(tx, candidateId, window);
+              const slot = await slotFor(tx, row.id, input.uploadId, 'PHOTO');
+              await verify(tx, slot);
+              const [seat] = await tx
+                .select({ active: candidateSeat.active })
+                .from(candidateSeat)
+                .where(eq(candidateSeat.candidateId, candidateId));
+              const [current] = await tx
+                .select({ sha256: photoVersion.sha256 })
+                .from(photoVersion)
+                .where(
+                  and(
+                    eq(photoVersion.applicationId, row.id),
+                    eq(photoVersion.version, row.photoVersion),
+                  ),
+                );
+              const body = (photoVersionNow: number, changed: boolean) => ({
+                photoVersion: photoVersionNow,
+                changed,
+                // Cards are made only for seated candidates; a seated one's card is redrawn on the priority queue.
+                cardReissue: changed && seat?.active ? 'QUEUED_PRIORITY' : 'NONE',
+                photoCutoffAt: cutoff?.toISOString() ?? null,
+              });
+              // The photo already in use: nothing changes, no event (FR-DOC-005).
+              if (current?.sha256.equals(slot.sha256)) {
+                return { statusCode: 200, body: body(row.photoVersion, false) };
+              }
+              const version = row.photoVersion + 1;
+              const now = clock.now();
+              await tx.insert(photoVersion).values({
+                applicationId: row.id,
+                version,
+                objectKey: slot.objectKey,
+                sha256: slot.sha256,
+                uploadedAt: now,
+                previousKey: row.photoKey,
+                changedBy: userId,
+              });
+              await tx
+                .update(application)
+                .set({ photoVersion: version, photoKey: slot.objectKey })
+                .where(eq(application.id, row.id));
+              // Its own aggregate: photo versions never collide with the application's own versions.
+              await deps.outbox.add(tx, {
+                type: CANDIDATE_PHOTO_CHANGED,
+                schemaVersion: '1.0',
+                aggregate: { type: 'CandidatePhoto', id: row.id, version },
+                payload: {
+                  applicationId: row.id,
+                  candidateId,
+                  examId,
+                  photoKey: slot.objectKey,
+                  photoVersion: version,
+                },
+              });
+              deps.logger.info(
+                {
+                  userId,
+                  action: 'application.photo',
+                  applicationId: row.id,
+                  before: row.photoKey,
+                  after: slot.objectKey,
+                  photoVersion: version,
+                },
+                'audit',
+              );
+              return { statusCode: 200, body: body(version, true) };
             },
           ),
         );
@@ -417,7 +575,14 @@ export function buildApplication(deps: ApplicationDeps): Express {
         const docType = input.docType ?? '';
         const sha256 = Buffer.from(input.sha256, 'hex');
         const slot = await db.transaction(async (tx) => {
-          await requireOpen(tx, 'Uploading');
+          // A submitted application's photo may change until the photo cutoff, after the window too (D-08).
+          const [submitted] =
+            input.purpose === 'PHOTO' ? await ownApplication(tx, candidateId) : [];
+          if (submitted?.status === 'SUBMITTED') {
+            await requireBeforeCutoff(tx, candidateId, await getWindow(tx));
+          } else {
+            await requireOpen(tx, 'Uploading');
+          }
           if (input.purpose === 'DOCUMENT') {
             const [type] = await tx
               .select()

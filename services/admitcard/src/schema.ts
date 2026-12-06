@@ -161,7 +161,7 @@ export const cardJob = pgTable(
     cardVersion: integer('card_version').notNull(),
     priority: jobPriority('priority').notNull(),
     enqueueSeq: bigserial('enqueue_seq', { mode: 'number' }).notNull(),
-    /** QUEUED | DONE | FAILED (the card could not be drawn; the job is closed) */
+    /** QUEUED | DONE | FAILED (the card could not be drawn; the job is closed) | CANCELLED (its card was superseded) */
     status: text('status').notNull(),
     /** Times the job was (re)sent to the queue: 1 at release, +1 per reconciler resend. */
     sends: integer('sends').notNull().default(1),
@@ -169,7 +169,7 @@ export const cardJob = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.candidateId, t.cardVersion] }),
-    check('job_status_known', sql`${t.status} IN ('QUEUED', 'DONE', 'FAILED')`),
+    check('job_status_known', sql`${t.status} IN ('QUEUED', 'DONE', 'FAILED', 'CANCELLED')`),
   ],
 );
 
