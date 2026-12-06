@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
  *   normalised = (raw - shift mean) / shift SD x overall SD + overall mean
  * with population statistics (divide by N). Raw marks are whole quarter marks, so every sum is an exact integer; the
  * only irrational step is a square root, taken to 40 decimal places, and only the final value is rounded: to 2
- * places, half-up (a tie goes away from zero). A shift whose SD is 0 gets the overall mean and is flagged.
+ * places, half-up (a tie goes away from zero); a value that can be exactly on a tie is computed exactly. A shift whose SD is 0 gets the overall mean and is flagged.
  */
 export const NORMALISATION_RULE_VERSION = 'pop-sd/half-up/2dp';
 
@@ -120,21 +120,32 @@ export function normalise(entries: readonly RawEntry[]): NormalisationResult {
     all.s += r;
     all.ss += r * r;
   }
-  // Square roots of N²·variance, scaled: sqrt(d)·10^40.
-  const rootOverall = isqrt(spread(all) * SCALE * SCALE);
-  const roots = new Map([...byShift].map(([k, x]) => [k, isqrt(spread(x) * SCALE * SCALE)]));
+  // In hundredths of a mark, with d = n·Σr² − s² for the shift and D the same for the whole exam (all exact):
+  //   overall mean = 100·S/(4N), and (r − s/n)/(√d/n) · √D/(4N) = (n·r − s)·√(D·d) / (4N·d)
+  // so normalised = (100·S·d + 100·(n·r − s)·√(D·d)) / (4N·d). One square root per shift, of an exact integer: when
+  // D·d is a perfect square the value is rational and is rounded exactly (a true .xx5 tie rounds half-up); otherwise
+  // it is irrational, cannot be a tie, and √(D·d) is taken to 40 places, far beyond the 2 that are kept.
+  const D = spread(all);
+  const roots = new Map(
+    [...byShift].map(([k, x]) => {
+      const dd = D * spread(x);
+      const q = isqrt(dd);
+      return [
+        k,
+        q * q === dd ? { root: q, scale: 1n } : { root: isqrt(dd * SCALE * SCALE), scale: SCALE },
+      ];
+    }),
+  );
   const marks = entries.map((e): Normalised => {
     const x = byShift.get(e.shiftId)!;
-    const root = roots.get(e.shiftId)!;
-    // In hundredths of a mark:
-    //   overall mean = 100·S/(4N); and (r − s/n)/(√d/n) · √D/(4N) = (n·r − s)·√D / (√d · 4N)
+    const d = spread(x);
     let value: bigint;
-    if (root === 0n) {
+    if (d === 0n) {
       value = divRound(100n * all.s, 4n * all.n);
     } else {
-      const meanTerm = 100n * all.s * root; // over 4N·root
-      const zTerm = 100n * (x.n * BigInt(e.rawQuarters) - x.s) * rootOverall; // over 4N·root
-      value = divRound(meanTerm + zTerm, 4n * all.n * root);
+      const { root, scale } = roots.get(e.shiftId)!;
+      const z = (x.n * BigInt(e.rawQuarters) - x.s) * root;
+      value = divRound(100n * (all.s * d * scale + z), 4n * all.n * d * scale);
     }
     return {
       id: e.id,

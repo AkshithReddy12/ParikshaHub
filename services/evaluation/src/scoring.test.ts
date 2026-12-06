@@ -103,6 +103,67 @@ describe('normalisation (FR-SCORE-008)', () => {
     ]);
   });
 
+  it('rounds a value exactly on a tie half-up when the square roots are rational (review case b0)', () => {
+    // d_B = 192, D = 2700: D·d_B = 720², so √(D/d_B) = 3.75 exactly and b0 is exactly 0.125.
+    const entries = [
+      ...[12, -7, 9, 12].map((rawQuarters, i) => ({ id: `a${i}`, shiftId: 'A', rawQuarters })),
+      ...[0, 0, 8, 0].map((rawQuarters, i) => ({ id: `b${i}`, shiftId: 'B', rawQuarters })),
+    ];
+    const r = normalise(entries);
+    expect(hundredthsToMarks(r.marks.find((m) => m.id === 'b0')!.normalisedHundredths)).toBe(
+      '0.13',
+    );
+  });
+
+  it('matches exact rational arithmetic on every population whose roots are rational', () => {
+    const spread = (xs: bigint[]) => {
+      const n = BigInt(xs.length);
+      const s = xs.reduce((a, b) => a + b, 0n);
+      return { n, s, d: n * xs.reduce((a, b) => a + b * b, 0n) - s * s };
+    };
+    const sqrtExact = (v: bigint) => {
+      const r = BigInt(Math.round(Math.sqrt(Number(v))));
+      return r * r === v ? r : undefined;
+    };
+    /** Reference: the value as a fraction num/den of hundredths, rounded half away from zero. */
+    const roundHalfUp = (num: bigint, den: bigint) => {
+      const neg = num < 0n !== den < 0n;
+      const [a, b] = [num < 0n ? -num : num, den < 0n ? -den : den];
+      const whole = a / b;
+      const rem = a - whole * b;
+      const q = 2n * rem >= b ? whole + 1n : whole;
+      return neg ? -q : q;
+    };
+    let seed = 11;
+    const rand = (k: number) => (seed = (seed * 1103515245 + 12345) % 2 ** 31) % k;
+    let checked = 0;
+    for (let trial = 0; trial < 40_000 && checked < 200; trial++) {
+      const shifts = {
+        A: Array.from({ length: 2 + rand(4) }, () => BigInt(rand(13) - 4)),
+        B: Array.from({ length: 2 + rand(4) }, () => BigInt(rand(13) - 4)),
+      };
+      const all = spread([...shifts.A, ...shifts.B]);
+      const stats = { A: spread(shifts.A), B: spread(shifts.B) };
+      if (stats.A.d === 0n || stats.B.d === 0n) continue;
+      const roots = { A: sqrtExact(all.d * stats.A.d), B: sqrtExact(all.d * stats.B.d) };
+      if (roots.A === undefined || roots.B === undefined) continue;
+      checked++;
+      const entries = (['A', 'B'] as const).flatMap((k) =>
+        shifts[k].map((r, i) => ({ id: `${k}${i}`, shiftId: k, rawQuarters: Number(r) })),
+      );
+      const got = new Map(normalise(entries).marks.map((m) => [m.id, m.normalisedHundredths]));
+      for (const k of ['A', 'B'] as const) {
+        const { n, s, d } = stats[k];
+        shifts[k].forEach((r, i) => {
+          const num = 100n * (all.s * d + (n * r - s) * roots[k]!);
+          const den = 4n * all.n * d;
+          expect(got.get(`${k}${i}`)).toBe(roundHalfUp(num, den));
+        });
+      }
+    }
+    expect(checked).toBeGreaterThanOrEqual(50);
+  });
+
   it('agrees with floating point to the cent on random shifts, and hashes the same result the same way', () => {
     let seed = 7;
     const rand = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;

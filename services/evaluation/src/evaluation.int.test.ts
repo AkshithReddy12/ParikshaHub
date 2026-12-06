@@ -610,4 +610,45 @@ describe('Scenario 10: revised answer key (needs Postgres and RabbitMQ)', () => 
     expect((await api('GET', '/me/marks', as('BOARD_ADMIN'))).status).toBe(403);
     expect((await api('GET', `/admin/scoring?examId=${exam}`, as('CANDIDATE'))).status).toBe(403);
   });
+
+  it('scores every sheet once when sheets arrive while a key is published and two workers score', async () => {
+    const arriving: Candidate[] = Array.from({ length: 40 }, (_v, i) => ({
+      candidateId: randomUUID(),
+      rollNo: rollNo(7_000 + i),
+      shiftId: 'S4',
+      sheetId: randomUUID(),
+      responses: randomResponses(7_000 + i),
+    }));
+    const workers = [await worker(), await worker()];
+    const [early, late] = [arriving.slice(0, 20), arriving.slice(20)];
+    for (const c of early) await sheetAccepted(c);
+    const s4 = baseKey(400);
+    const [published] = await Promise.all([
+      publish('PROVISIONAL', 'Key for S4', { S4: s4 }),
+      ...late.map((c) => sheetAccepted(c)),
+    ]);
+    expect(published.status).toBe(201);
+    const { sagaId, versions } = published.body as {
+      sagaId: string;
+      versions: { keyVersionId: string; runId: string }[];
+    };
+    await sagaDone(sagaId);
+    for (const w of workers) await w.consumer.stop();
+    const marks = await database.db
+      .select()
+      .from(mark)
+      .where(eq(mark.keyVersionId, versions[0]!.keyVersionId));
+    expect(marks).toHaveLength(arriving.length);
+    expect(new Set(marks.map((m) => m.sheetId)).size).toBe(arriving.length);
+    for (const c of arriving) {
+      expect(marks.find((m) => m.sheetId === c.sheetId)?.rawQuarters).toBe(
+        scoreSheet(c.responses, s4).rawQuarters,
+      );
+    }
+    const [r] = await database.db
+      .select()
+      .from(scoringRun)
+      .where(eq(scoringRun.id, versions[0]!.runId));
+    expect(r).toMatchObject({ status: 'COMPLETED', sheetCount: arriving.length });
+  }, 90_000);
 });

@@ -58,6 +58,11 @@ export interface EvaluationDeps {
 const queueOf = (deps: EvaluationDeps) => deps.scoringQueue ?? SCORING_QUEUE;
 
 /**
+ * Lock order (no transaction takes them the other way round, so they cannot deadlock):
+ * - publishing keys and projecting a sheet: the shift lock(s) first, in shift order; they lock no existing run.
+ * - a chunk: its chunk row, then its run row, then (closing the run) the shift lock, then the saga row.
+ * - Normalise: the saga row, then the exam's normalisation lock.
+ *
  * One shift at a time: publishing a key (which fixes the run's chunks), scoring an arriving sheet against the current
  * key, and closing a run (which sweeps up any sheet the chunks missed) never interleave for the same shift, so no
  * sheet can fall between a run's chunks and the arrival path.
