@@ -28,7 +28,7 @@ import {
 } from '@ph/platform/events';
 import { createTestDatabase, type TestDatabase } from '@ph/platform/testing';
 import { prng, randomResponses, rollNo } from '@ph/sim-hub';
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildEvaluation } from './app.js';
 import {
@@ -120,8 +120,9 @@ describe('Scenario 10: revised answer key (needs Postgres and RabbitMQ)', () => 
   });
   const count = async (query: string, params: unknown[] = []) =>
     Number((await database.pool.query<{ n: string }>(query, params)).rows[0]!.n);
+  // In the order they were written: without ORDER BY, Postgres may return a row the relay has since updated last.
   const events = (type: string) =>
-    database.db.select().from(outbox).where(eq(outbox.eventType, type));
+    database.db.select().from(outbox).where(eq(outbox.eventType, type)).orderBy(asc(outbox.seq));
   const as = (role: Role, extra: { candidateId?: string } = {}) =>
     signIdentity({ userId: randomUUID(), role, ...extra }, SECRET);
   const controller = as('CONTROLLER');

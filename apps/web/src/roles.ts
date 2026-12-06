@@ -42,10 +42,10 @@ const QR: MenuItem = { label: 'Admit card check', to: '/check', ready: true };
 /** Each role's screens, in the order of its work. Screens arrive role by role (docs/solution.md §8). */
 export const MENU: Record<Role, readonly MenuItem[]> = {
   CANDIDATE: [
-    { label: 'Application', to: '/me/application', ready: false },
-    { label: 'Fees', to: '/me/fees', ready: false },
-    { label: 'Admit card', to: '/me/admit-card', ready: false },
-    { label: 'Marks', to: '/me/marks', ready: false },
+    { label: 'Application', to: '/me/application', ready: true },
+    { label: 'Fees', to: '/me/fees', ready: true },
+    { label: 'Admit card', to: '/me/admit-card', ready: true },
+    { label: 'Marks', to: '/me/marks', ready: true },
   ],
   BOARD_ADMIN: [
     { label: 'Exam setup', to: '/admin/catalog', ready: false },

@@ -11,9 +11,10 @@ const signed = (orderId: string, amountPaise: number) => ({
   sig: signCheckout(SECRET, orderId, amountPaise),
 });
 
-function setup() {
+function setup(extra: { returnUrl?: string } = {}) {
   const sent: { body: string; headers: Record<string, string> }[] = [];
   const sim = buildSimulator({
+    ...extra,
     logger: createLogger({ service: 'sim-test', level: 'silent' }),
     callbackUrl: 'http://platform.test/callbacks/payment',
     secret: SECRET,
@@ -159,6 +160,29 @@ describe('payment gateway simulator', () => {
     await inject(sim.app, { method: 'POST', url: '/checkout/o4/pay', payload: good });
     await new Promise((r) => setTimeout(r, 10));
     expect(JSON.parse(sent[0]!.body)).toMatchObject({ orderId: 'o4', amountPaise: 100 });
+  });
+
+  it('sends a browser back to the platform after paying, and still answers API clients in JSON', async () => {
+    const { sim } = setup({ returnUrl: 'http://web.test/me/fees' });
+    apps.push(sim);
+    const good = signed('o<5>', 50_000);
+    // The checkout form, as a browser posts it.
+    const page = await inject(sim.app, {
+      method: 'POST',
+      url: `/checkout/${encodeURIComponent('o<5>')}/pay`,
+      headers: {
+        accept: 'text/html,application/xhtml+xml',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      rawBody: `amountPaise=50000&sig=${encodeURIComponent(good.sig)}`,
+    });
+    expect(page.statusCode).toBe(200);
+    expect(page.headers['content-type']).toMatch(/html/);
+    expect(page.body).toContain('href="http://web.test/me/fees?orderId=o%3C5%3E"');
+    expect(page.body).not.toContain('<5>');
+    const good6 = signed('o6', 50_000);
+    const api = await inject(sim.app, { method: 'POST', url: '/checkout/o6/pay', payload: good6 });
+    expect(api.json()).toMatchObject({ orderId: 'o6' });
   });
 
   it('keeps a refund PENDING while asked to, then confirms it on the next status query', async () => {

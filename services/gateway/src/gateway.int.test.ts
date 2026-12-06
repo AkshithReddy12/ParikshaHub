@@ -48,7 +48,10 @@ describe('gateway (needs the Postgres container)', () => {
   };
   const faults: unknown[] = [];
 
-  const gateway = (env: Record<string, string> = {}) => {
+  const gateway = (
+    env: Record<string, string> = {},
+    logger = createLogger({ service: 'gateway-test', level: 'silent' }),
+  ) => {
     const config = loadConfig(gatewayEnvSchema, {
       REDIS_URL: 'redis://localhost:6379',
       INTERNAL_IDENTITY_SECRET: SECRET,
@@ -67,7 +70,7 @@ describe('gateway (needs the Postgres container)', () => {
     });
     const app = buildGateway({
       config,
-      logger: createLogger({ service: 'gateway-test', level: 'silent' }),
+      logger,
       sessions: new Sessions(database.db, sessionClock, 30 * 60_000),
       clock,
       fetch: ((url: string, init: RequestInit) => {
@@ -531,13 +534,20 @@ describe('gateway (needs the Postgres container)', () => {
     writeFileSync(path.join(dir, 'assets', 'index-abc.js'), 'console.log(1)');
     writeFileSync(path.join(dir, 'favicon.svg'), '<svg/>');
     try {
-      const app = gateway({ WEB_DIST: dir });
+      const app = gateway({
+        WEB_DIST: dir,
+        WEB_CONNECT_SRC: 'http://localhost:8333/, https://files.example.test',
+      });
       const html = { accept: 'text/html,application/xhtml+xml' };
       for (const url of ['/', '/login', '/check/abc', '/admin/allocation/runs/1']) {
         const page = await inject(app, { url, headers: html });
         expect(page.statusCode, url).toBe(200);
         expect(page.body).toContain('<title>web</title>');
         expect(page.headers['content-security-policy']).toMatch(/script-src 'self'/);
+        // Uploads go straight to the object store's public address, and nowhere else.
+        expect(page.headers['content-security-policy']).toContain(
+          "connect-src 'self' http://localhost:8333 https://files.example.test;",
+        );
         expect(page.headers['cache-control']).toBe('no-cache');
       }
       const asset = await inject(app, { url: '/assets/index-abc.js' });
@@ -558,6 +568,15 @@ describe('gateway (needs the Postgres container)', () => {
       expect(upper.statusCode).toBe(404);
       expect(upper.headers['content-type']).toMatch(/json/);
       expect((await inject(app, { method: 'POST', url: '/login' })).statusCode).toBe(404);
+      // Serving the app without the object store's origin is a mistake to say out loud at start-up.
+      const warned: string[] = [];
+      const quiet = createLogger({ service: 'gateway-test', level: 'silent' });
+      quiet.warn = (msg: string) => void warned.push(msg);
+      gateway({ WEB_DIST: dir }, quiet);
+      expect(warned).toEqual([expect.stringMatching(/WEB_CONNECT_SRC is empty/)]);
+      warned.length = 0;
+      gateway({ WEB_DIST: dir, WEB_CONNECT_SRC: 'http://localhost:8333' }, quiet);
+      expect(warned).toEqual([]);
       // Without WEB_DIST the gateway is the API alone.
       expect((await inject(gateway(), { url: '/', headers: html })).statusCode).toBe(404);
     } finally {

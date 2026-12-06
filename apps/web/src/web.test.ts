@@ -54,3 +54,37 @@ describe('web helpers', () => {
     expect(isRole('candidate')).toBe(false);
   });
 });
+
+describe('candidate helpers', () => {
+  it('asks for the documents a declaration needs, as the application service checks', async () => {
+    const { documentsNeeded } = await import('./demo');
+    const codes = (c: string, a: boolean) => documentsNeeded(c, a).map((d) => d.code);
+    expect(codes('GEN', false)).toEqual(['MARKS_10TH', 'PHOTO_ID']);
+    expect(codes('SC', false)).toEqual(['MARKS_10TH', 'PHOTO_ID', 'CASTE']);
+    expect(codes('GEN', true)).toEqual(['MARKS_10TH', 'PHOTO_ID', 'DISABILITY']);
+  });
+
+  it('refuses a file of the wrong type or size before uploading it', async () => {
+    const { checkFile } = await import('./upload');
+    const f = (type: string, size: number) => new File([new Uint8Array(size)], 'f', { type });
+    expect(checkFile(f('image/png', 10), 'PHOTO')).toBeNull();
+    expect(checkFile(f('application/pdf', 10), 'PHOTO')).toMatch(/JPEG or PNG/);
+    expect(checkFile(f('application/pdf', 10), 'DOCUMENT')).toBeNull();
+    expect(checkFile(f('image/gif', 10), 'DOCUMENT')).toMatch(/PDF, JPEG or PNG/);
+    expect(checkFile(f('image/png', 0), 'SIGNATURE')).toMatch(/empty/);
+    expect(checkFile(f('image/png', 2 * 1024 * 1024 + 1), 'PHOTO')).toMatch(/2 MB/);
+  });
+
+  it('formats money and codes', async () => {
+    const { rupees, words } = await import('./format');
+    expect(rupees(50_000)).toBe('₹500.00');
+    expect(words('SEAT_CHANGED')).toBe('Seat changed');
+  });
+
+  it('hashes like the server does', async () => {
+    const { sha256Hex } = await import('./upload');
+    expect(await sha256Hex(new TextEncoder().encode('abc').buffer)).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+  });
+});
