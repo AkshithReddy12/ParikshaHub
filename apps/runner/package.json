@@ -15,6 +15,7 @@
     "@ph/application": "workspace:*",
     "@ph/catalog": "workspace:*",
     "@ph/echo": "workspace:*",
+    "@ph/evaluation": "workspace:*",
     "@ph/gateway": "workspace:*",
     "@ph/payment": "workspace:*",
     "@ph/scanning": "workspace:*",

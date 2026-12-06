@@ -770,35 +770,50 @@ CREATE TABLE sheet_response (                                 -- FR-SCAN-009; re
 
 ## 8. evaluation
 
+Built with Scenario 10: candidates and sheets (projections), key versions, scoring runs and chunks, marks,
+normalisation versions and the saga that ties a key publication to its normalisation.
+
 ```sql
--- Projection of sheets (from SheetAccepted/SheetFlagged; responses travel in the event).
+-- Roll number to candidate (ApplicationSubmitted / ApplicationCorrected; newer aggregate versions win).
+CREATE TABLE eval_candidate (
+  candidate_id   uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  roll_no        text NOT NULL,
+  version        bigint NOT NULL,
+  CONSTRAINT one_candidate_per_roll UNIQUE (exam_id, roll_no)
+);
+
+-- Projection of SheetAccepted; the responses travel in the event. NEEDS_REVIEW: not machine-readable, not scored
+-- until manual review (Scenario 8).
+CREATE TYPE eval_sheet_state AS ENUM ('SCORABLE','NEEDS_REVIEW');
 CREATE TABLE eval_sheet (
   sheet_id       uuid PRIMARY KEY,
   exam_id        text NOT NULL,
   shift_id       text NOT NULL,
-  roll_no        text,                                        -- null until review confirms an unreadable roll number
-  candidate_id   uuid,
+  roll_no        text NOT NULL,
   sha256         bytea NOT NULL,
-  responses      text[] NOT NULL CHECK (cardinality(responses) = 150),
-  state          text NOT NULL                                -- SCORABLE | NEEDS_REVIEW | ABSENT_WITH_SHEET | UNRESOLVABLE
+  responses      text[] NOT NULL CHECK (cardinality(responses) = 150),   -- '', 'A', 'AC', '?'
+  state          eval_sheet_state NOT NULL,
+  version        bigint NOT NULL                              -- the scan number
 );
-CREATE UNIQUE INDEX one_sheet_per_roll ON eval_sheet (exam_id, shift_id, roll_no) WHERE roll_no IS NOT NULL;
+CREATE UNIQUE INDEX one_sheet_per_roll ON eval_sheet (exam_id, shift_id, roll_no);
 
 CREATE TYPE key_status AS ENUM ('PROVISIONAL','REVISED','FINAL');
-CREATE TABLE key_version (
+CREATE TABLE key_version (                                    -- immutable once published (FR-KEY-004)
   id             uuid PRIMARY KEY,
   exam_id        text NOT NULL,
   shift_id       text NOT NULL,
   number         int  NOT NULL,
   status         key_status NOT NULL,
   reason         text NOT NULL,
-  parent_id      uuid REFERENCES key_version(id),
-  publish_batch  uuid NOT NULL,                               -- FR-KEY-006: one batch applies to all shifts named, atomically
+  parent_id      uuid,                                        -- the version it revises
+  publish_batch  uuid NOT NULL,                               -- FR-KEY-006: one publication commits all its shifts
   content_hash   bytea NOT NULL,
+  published_by   text NOT NULL,
   published_at   timestamptz NOT NULL,
-  UNIQUE (shift_id, number)
+  CONSTRAINT key_number UNIQUE (exam_id, shift_id, number)
 );
-CREATE UNIQUE INDEX one_final_key ON key_version (shift_id) WHERE status = 'FINAL';
+CREATE UNIQUE INDEX one_final_key ON key_version (exam_id, shift_id) WHERE status = 'FINAL';
 CREATE TABLE key_question (
   key_version_id uuid NOT NULL REFERENCES key_version(id),
   q_no           smallint NOT NULL CHECK (q_no BETWEEN 1 AND 150),
@@ -808,6 +823,99 @@ CREATE TABLE key_question (
   CHECK (dropped OR cardinality(accepted) >= 1)
 );
 
+-- One run per key version: its shift's scorable sheets, cut into chunks by sheet id when the key is published.
+-- saga_id: the key publication (or normalisation request) it belongs to.
+CREATE TYPE run_status AS ENUM ('RUNNING','COMPLETED');
+CREATE TABLE scoring_run (
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  shift_id       text NOT NULL,
+  key_version_id uuid NOT NULL REFERENCES key_version(id),
+  saga_id        uuid NOT NULL,
+  total_chunks   int  NOT NULL,
+  status         run_status NOT NULL,
+  sheet_count    int,                                         -- marks for this key when the run completed
+  started_at     timestamptz NOT NULL,
+  completed_at   timestamptz,
+  CONSTRAINT one_run_per_key UNIQUE (key_version_id)
+);
+CREATE TYPE chunk_status AS ENUM ('PENDING','DONE');
+CREATE TABLE scoring_chunk (                                  -- FR-SCORE-004: the run knows which chunks are done
+  run_id         uuid NOT NULL REFERENCES scoring_run(id),
+  chunk_no       int  NOT NULL,
+  first_sheet    uuid,                                        -- inclusive sheet id range; both null for a shift with
+  last_sheet     uuid,                                        -- no sheets yet (the chunk only closes the run)
+  status         chunk_status NOT NULL,
+  scored         int,
+  completed_at   timestamptz,
+  PRIMARY KEY (run_id, chunk_no)
+);
+
+-- Never updated: a new key version adds new marks; old ones stay for history (FR-SCORE-005).
+CREATE TABLE mark (
+  id             uuid PRIMARY KEY,
+  sheet_id       uuid NOT NULL REFERENCES eval_sheet(sheet_id),
+  sheet_sha256   bytea NOT NULL,                              -- INV 5: the image the mark came from
+  key_version_id uuid NOT NULL REFERENCES key_version(id),    -- INV 5
+  scoring_rule_version text NOT NULL,                         -- 'v1' (SRS 5.5)
+  run_id         uuid NOT NULL REFERENCES scoring_run(id),
+  raw_quarters   int  NOT NULL,                               -- exact: +4 correct, -1 wrong (37.75 = 151)
+  correct        smallint NOT NULL,
+  wrong          smallint NOT NULL,
+  blank          smallint NOT NULL,                           -- includes unreadable ('?') marks
+  dropped_awarded smallint NOT NULL,
+  outcomes       text NOT NULL CHECK (length(outcomes) = 150),-- per question: C W B U(nreadable) D(ropped)
+  scored_at      timestamptz NOT NULL,
+  CONSTRAINT one_mark_per_key UNIQUE (sheet_id, key_version_id)  -- INV 4 / FR-SCORE-003
+);
+CREATE INDEX mark_run ON mark (run_id);
+
+CREATE TABLE normalisation_version (                          -- FR-SCORE-009
+  id             uuid PRIMARY KEY,
+  exam_id        text NOT NULL,
+  number         int  NOT NULL,
+  key_versions   jsonb NOT NULL,                              -- {shiftId: keyVersionId}
+  shift_stats    jsonb NOT NULL,                              -- {shiftId: {n, sumQuarters, sumSqQuarters, mean, sd, sdZero?}}
+  overall_stats  jsonb NOT NULL,                              -- exact sums; mean and sd to 12 places
+  rule_version   text NOT NULL,                               -- 'pop-sd/half-up/2dp'
+  reason         text NOT NULL,
+  saga_id        uuid NOT NULL,
+  result_hash    bytea NOT NULL,                              -- sha256 of every (shift, roll, raw, normalised) line
+  created_at     timestamptz NOT NULL,
+  CONSTRAINT normalisation_number UNIQUE (exam_id, number)
+);
+CREATE TABLE normalised_mark (
+  normalisation_version_id uuid NOT NULL REFERENCES normalisation_version(id),   -- INV 5
+  mark_id        uuid NOT NULL REFERENCES mark(id),
+  shift_id       text NOT NULL,
+  roll_no        text NOT NULL,
+  candidate_id   uuid,                                        -- null when the roll number has no application here
+  raw_quarters   int  NOT NULL,
+  normalised_hundredths bigint NOT NULL,                      -- rounded to 2 places, half-up (away from zero)
+  wrong          smallint NOT NULL,                           -- merit tie-break
+  PRIMARY KEY (normalisation_version_id, mark_id)
+);
+CREATE INDEX normalised_candidate ON normalised_mark (candidate_id);
+
+-- NFR-MSG-008. KEY_PUBLISHED: RESCORING until every run it started is complete, then NORMALISING (one Normalise job),
+-- then DONE. NORMALISE (on request): straight to NORMALISING. outcome: {normalisationVersionId, number}, or
+-- {skipped: SHIFTS_WITHOUT_KEY, shifts} / {skipped: NO_MARKS} when it could not normalise.
+CREATE TYPE saga_state AS ENUM ('RESCORING','NORMALISING','DONE');
+CREATE TABLE saga (
+  id             uuid PRIMARY KEY,
+  type           text NOT NULL,                               -- KEY_PUBLISHED | NORMALISE
+  exam_id        text NOT NULL,
+  state          saga_state NOT NULL,
+  reason         text NOT NULL,
+  outcome        jsonb,
+  created_at     timestamptz NOT NULL,
+  updated_at     timestamptz NOT NULL
+);
+```
+
+Designed, not built yet (objections: Scenario 9; manual review and the per-shift gate: Scenarios 8 and 15):
+
+```sql
 CREATE TYPE objection_status AS ENUM ('AWAITING_PAYMENT','PAID','UPHELD','REJECTED','CANCELLED');
 CREATE TABLE objection (
   id             uuid PRIMARY KEY,
@@ -865,74 +973,6 @@ CREATE TABLE review_task (
 );
 CREATE UNIQUE INDEX one_task_per_sheet_kind ON review_task (sheet_id, kind) WHERE sheet_id IS NOT NULL;
 CREATE UNIQUE INDEX one_missing_task ON review_task (exam_id, shift_id, roll_no) WHERE kind = 'MISSING_SHEET';
-
-CREATE TABLE scoring_run (
-  id             uuid PRIMARY KEY,
-  shift_id       text NOT NULL,
-  key_version_id uuid NOT NULL REFERENCES key_version(id),
-  saga_id        uuid,
-  total_chunks   int  NOT NULL,
-  status         text NOT NULL,                               -- RUNNING | COMPLETED | FAILED
-  UNIQUE (shift_id, key_version_id)
-);
-CREATE TABLE scoring_chunk (
-  run_id         uuid NOT NULL REFERENCES scoring_run(id),
-  chunk_no       int  NOT NULL,
-  first_sheet    uuid NOT NULL,                               -- deterministic ranges by sheet_id order
-  last_sheet     uuid NOT NULL,
-  status         text NOT NULL,                               -- PENDING | DONE
-  completed_at   timestamptz,
-  PRIMARY KEY (run_id, chunk_no)
-);
-CREATE TABLE mark (
-  id             uuid PRIMARY KEY,
-  sheet_id       uuid NOT NULL REFERENCES eval_sheet(sheet_id),
-  sheet_sha256   bytea NOT NULL,                              -- INV 5: image the mark came from
-  key_version_id uuid NOT NULL REFERENCES key_version(id),    -- INV 5
-  scoring_rule_version text NOT NULL,
-  run_id         uuid NOT NULL REFERENCES scoring_run(id),
-  raw            numeric(7,2) NOT NULL,
-  correct        smallint NOT NULL,
-  wrong          smallint NOT NULL,
-  blank          smallint NOT NULL,
-  dropped_awarded smallint NOT NULL,
-  per_question   jsonb NOT NULL,                              -- [{q, marked, accepted, outcome, delta}]
-  withdrawn      boolean NOT NULL DEFAULT false,              -- FR-ATT-004
-  UNIQUE (sheet_id, key_version_id)                           -- INV 4: scored once per key version
-);
-
-CREATE TABLE normalisation_version (
-  id             uuid PRIMARY KEY,
-  exam_id        text NOT NULL,
-  number         int  NOT NULL,
-  key_versions   jsonb NOT NULL,                              -- {shiftId: keyVersionId}
-  shift_stats    jsonb NOT NULL,                              -- {shiftId: {n, mean, sd}} exact decimals as strings
-  overall_stats  jsonb NOT NULL,                              -- {n, mean, sd}
-  rule_version   text NOT NULL,                               -- 'pop-sd/half-up/2dp'
-  reason         text NOT NULL,
-  result_hash    bytea NOT NULL,
-  created_at     timestamptz NOT NULL,
-  UNIQUE (exam_id, number)
-);
-CREATE TABLE normalised_mark (
-  normalisation_version_id uuid NOT NULL REFERENCES normalisation_version(id),   -- INV 5
-  candidate_id   uuid NOT NULL,
-  mark_id        uuid NOT NULL REFERENCES mark(id),
-  raw            numeric(7,2) NOT NULL,
-  normalised     numeric(7,2) NOT NULL,
-  wrong          smallint NOT NULL,
-  PRIMARY KEY (normalisation_version_id, candidate_id)
-);
-
-CREATE TABLE saga (                                           -- NFR-MSG-008
-  id             uuid PRIMARY KEY,
-  type           text NOT NULL,                               -- KEY_REVISION
-  state          text NOT NULL,                               -- RESCORING | NORMALISING | AWAITING_RESULT | DONE | NEEDS_ATTENTION
-  context        jsonb NOT NULL,
-  attempts       int  NOT NULL DEFAULT 0,
-  last_error     text,
-  updated_at     timestamptz NOT NULL
-);
 ```
 
 ---

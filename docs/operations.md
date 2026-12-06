@@ -283,20 +283,66 @@ What that means for 9 lakh sheets (an estimate from the sample, not measured):
   10 to 15 GB with the primary key. This is the table to watch; partitioning it by exam and shift is the next step if
   it grows past one exam.
 
-## 5. Result day
+## 5. Answer keys, scoring and normalisation (Scenario 10)
+
+1. As `demo.controller`, `POST /api/v1/admin/answer-keys` with `{examId, status, reason, shifts: [{shiftId,
+   questions: [150 × {qNo, accepted: ["B"] | ["B","D"], dropped}]}]}` and an `Idempotency-Key`. Every shift named gets
+   its next version in one transaction (all or none; FR-KEY-006). `FINAL` closes a shift: no version after it.
+2. Each version starts a scoring run of its shift: the scorable sheets at that moment, cut into chunks of
+   `SCORING_CHUNK_SIZE` (1,000) by sheet id, one `ScoreChunk` job each on `scoring.chunks`. `scoring-worker` writes one
+   mark per sheet and key version (unique), so a resent job or a killed worker never scores a sheet twice. The last
+   chunk scores any sheet that arrived during the run. A sheet that arrives after a key is scored on arrival.
+3. When all of a publication's runs are complete, its saga queues `Normalise`: the exam is normalised against every
+   shift's current key, as a new numbered `normalisation_version` with its statistics, key versions and result hash.
+   If a shift has sheets but no key yet, or its run is still going, the saga ends without a version and says which
+   shifts (`GET /api/v1/admin/scoring?examId=…`, `sagas[].outcome`). `POST /api/v1/admin/normalisation` normalises
+   again on request, e.g. after late sheets.
+4. `GET /api/v1/admin/marks?examId=…&rollNo=…`, or a candidate's own `GET /api/v1/me/marks`, lists each key version's
+   raw mark, each revision's changed questions with the candidate's outcome before and after, and every normalised
+   mark with its change.
+
+A shift whose marks all equal (SD 0) gets the overall mean, and the worker logs a `SHIFT_SD_ZERO` alert.
+`docker compose kill scoring-worker` during a run, then `docker compose up -d scoring-worker`: the run completes with
+one mark per sheet.
+
+**Sizing from a 90-sheet sample (not a 9 lakh run).** `services/evaluation/src/evaluation.int.test.ts` publishes keys
+for three shifts of 30 sheets (chunks of 8, so 12 chunks), scores them with one worker and normalises; then revises
+one shift with the worker killed halfway. Real Postgres and RabbitMQ on a laptop (3 runs):
+
+| Measured | Value |
+|---|---|
+| Publish to normalised, 90 sheets, 12 chunks, one worker | 0.7 to 1.3 s (70 to 123 sheets/s) |
+| Scoring one sheet (CPU only, 150 questions) | about 16 µs |
+| Normalisation arithmetic, 3 lakh marks (CPU only, exact integers) | about 1.2 s |
+| Memory on the stack after e2e | scoring-worker 38 MiB, evaluation 49 MiB |
+
+What that means for 9 lakh sheets (an estimate, not measured):
+
+- **Scoring.** The sample's rate is set by the job round trip of its tiny chunks (8 sheets), not by scoring: the
+  arithmetic is 16 µs a sheet, about 15 s of CPU for 9 lakh. The real cost is two inserted rows per sheet (the mark and
+  its `SheetScored` outbox row) plus relaying 9 lakh events. Assuming 2,000 to 5,000 sheets/s per worker for
+  1,000-sheet chunks, a full scoring is 3 to 8 minutes per worker, and chunks spread over workers
+  (`docker compose up --scale scoring-worker=N`). A 3 lakh re-score (one shift) is a third of that.
+- **Normalisation.** About 4 s of arithmetic for 9 lakh marks, then 9 lakh `normalised_mark` rows written in one
+  transaction (estimated well under a minute, not tried).
+- **Database.** One `mark` row per sheet per key version (about 200 bytes with the 150-letter outcomes): about 180 MB
+  per full scoring, plus the same number of `normalised_mark` rows per normalisation. Old versions are kept for
+  history (FR-SCORE-005).
+
+## 6. Result day
 
 _TODO (after Scenario 12/13 and the load test): read-model capacity, measured lookups per second and where it
 struggles, notification drain time with WhatsApp + SMS, what scales, what breaks first._
 
-## 6. Keeping marks and money correct
+## 7. Keeping marks and money correct
 
 _TODO: outbox/inbox, constraints, reconciliation jobs and the invariant checker, with how each is monitored._
 
-## 7. Monitoring and alerts
+## 8. Monitoring and alerts
 
 _TODO: metrics and alert thresholds from NFR-OPS-003/004._
 
-## 8. Production shape (beyond the demo)
+## 9. Production shape (beyond the demo)
 
 _TODO: managed data services (RDS with synchronous standby for RPO 0, Amazon S3, Amazon MQ cluster, ElastiCache with
 replicas) via env changes only, ECS services per component with autoscaling on queue depth, CloudFront in front of

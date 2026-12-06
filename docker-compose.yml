@@ -116,6 +116,7 @@ services:
       ALLOCATION_URL: http://allocation:3006
       ADMITCARD_URL: http://admitcard:3008
       SCANNING_URL: http://scanning:3010
+      EVALUATION_URL: http://evaluation:3012
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
@@ -324,6 +325,35 @@ services:
     healthcheck:
       <<: *hc
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3011/readyz || exit 1"]
+
+  # Evaluation API and projections (candidates, accepted sheets): answer keys, scoring runs, normalisation, marks.
+  evaluation:
+    <<: *app
+    environment: &evaluation-env
+      <<: *app-env
+      PH_COMPONENTS: evaluation
+      PORT: 3012
+      DATABASE_URL_EVALUATION: postgres://ph_evaluation:ph_evaluation_local_only@postgres:5432/ph_evaluation
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3012/readyz || exit 1"]
+
+  # Scoring (queue scoring.chunks): one chunk of sheets per job, marks unique per (sheet, key version); normalisation.
+  scoring-worker:
+    <<: *app
+    environment:
+      <<: *evaluation-env
+      PH_COMPONENTS: scoring-worker
+      PORT: 3013
+    depends_on:
+      evaluation: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3013/readyz || exit 1"]
 
   # Stand-in payment gateway with fault switches (PUT /api/v1/test/faults/payment). The candidate's browser opens its
   # checkout page, so it is published on this machine.

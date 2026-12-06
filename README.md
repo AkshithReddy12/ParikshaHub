@@ -75,6 +75,14 @@ stores each sheet's 150 answers once. `simulators/hub` makes sample batches and 
 docs/operations.md §4 has the 40-sheet sample and what it means for 9 lakh.
 `tests/e2e/scenario7-scanning.e2e.test.ts` runs this through the stack.
 
+**Answer keys and scoring (Scenario 10).** As `demo.controller`, `POST /api/v1/admin/answer-keys` with the exam, a
+status (`PROVISIONAL`, `REVISED`, `FINAL`), a reason and all 150 questions of each shift publishes key versions for
+those shifts together. `scoring-worker` scores each shift's sheets in chunks (one mark per sheet and key version) and the
+exam is normalised once every shift is scored. `GET /api/v1/admin/scoring?examId=…` shows runs, sagas and the latest
+normalisation; `GET /api/v1/admin/marks?examId=…&rollNo=…` (or a candidate's `GET /api/v1/me/marks`) explains how each
+key revision changed the marks. docs/operations.md §5 has the sample and what it means for 9 lakh.
+`tests/e2e/scenario10-keys.e2e.test.ts` runs this through the stack.
+
 ### Developing
 
 Needs Node.js 22.12 or later and pnpm (the pinned version is in `package.json`; `npm i -g pnpm` or `corepack enable`).

@@ -236,6 +236,9 @@ importers:
       '@ph/echo':
         specifier: workspace:*
         version: link:../../services/echo
+      '@ph/evaluation':
+        specifier: workspace:*
+        version: link:../../services/evaluation
       '@ph/gateway':
         specifier: workspace:*
         version: link:../../services/gateway
@@ -467,6 +470,43 @@ importers:
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
+      drizzle-kit:
+        specifier: ^0.31.11
+        version: 0.31.11
+
+  services/evaluation:
+    dependencies:
+      '@ph/platform':
+        specifier: workspace:*
+        version: link:../../packages/platform
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
+      ioredis:
+        specifier: ^6.1.1
+        version: 6.1.1
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@ph/sim-hub':
+        specifier: workspace:*
+        version: link:../../simulators/hub
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11

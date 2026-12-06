@@ -57,6 +57,7 @@ describe('gateway (needs the Postgres container)', () => {
       ALLOCATION_URL: upstreamUrl,
       ADMITCARD_URL: upstreamUrl,
       SCANNING_URL: upstreamUrl,
+      EVALUATION_URL: upstreamUrl,
       SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
       ...env,
     });
@@ -428,6 +429,12 @@ describe('gateway (needs the Postgres container)', () => {
     const hub = { authorization: `Bearer ${await tokenFor(app, 'HUB')}` };
     expect(await status('/hub/sessions/x', hub)).toBe(200);
     expect(await status('/hub/sessions/x', controller)).toBe(403);
+    expect(await status('/admin/answer-keys?examId=E', controller)).toBe(200);
+    expect(await status('/admin/scoring?examId=E', admin)).toBe(200);
+    expect(await status('/admin/answer-keys?examId=E', candidate)).toBe(403);
+    expect(await status('/admin/answer-keys?examId=E', hub)).toBe(403);
+    expect(await status('/me/marks', candidate)).toBe(200);
+    expect(await status('/me/marks', admin)).toBe(403);
     expect(seen.map((s) => (s as { url: string }).url)).toEqual([
       '/admin/catalog/centres',
       '/admin/allocation/runs?examId=E',
@@ -436,6 +443,9 @@ describe('gateway (needs the Postgres container)', () => {
       '/admin/admit-cards?examId=E',
       '/me/admit-card',
       '/hub/sessions/x',
+      '/admin/answer-keys?examId=E',
+      '/admin/scoring?examId=E',
+      '/me/marks',
     ]);
   });
 
