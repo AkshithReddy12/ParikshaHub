@@ -409,9 +409,11 @@ _TODO — updated as each scenario lands._
 
 ## 9. Known bugs and limitations
 
-- Web app (`apps/web`): a demo front end, built role by role. This version has sign-in, registration, role menus and
-  the public QR check (paste the code's text; no camera scanning). Screens for each role's work follow; until then
-  they show as "coming soon". The session token is kept in the tab's `sessionStorage` (cleared when the tab closes;
+- Web app (`apps/web`): a demo front end, built role by role. This version has sign-in, registration, role menus,
+  the public QR check (paste the code's text; no camera scanning) and the candidate's screens. Other roles' screens
+  follow; until then they show as "coming soon". The candidate API has no list of districts or posts, so the
+  application form offers the demo exam's (D01 to D30, P01 to P05) from `apps/web/src/demo.ts`; a real exam would
+  serve them from the catalog. The session token is kept in the tab's `sessionStorage` (cleared when the tab closes;
   the page's CSP allows scripts from its own origin only).
 - Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval") and
   `ApplicationCorrected` changes to preferences are not built yet. Exceptions are resolved by a resolution run

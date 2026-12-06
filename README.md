@@ -38,7 +38,9 @@ own update command.
 **Web app.** http://localhost:8080 is a small React app (`apps/web`) served by the gateway on the API's own origin.
 Sign in as any demo login to see that role's menu; candidates can also register. The admit-card check
 (http://localhost:8080/check) needs no login: paste the text of a card's QR code (`PHCARD1:…`). Each role's screens
-are being added in turn; the rest show as "coming soon". To work on it with live reload, run the stack and
+are being added in turn; the rest show as "coming soon". A candidate can apply (photo, signature and documents upload
+straight to the object store), pay the fee at the simulated gateway and come back to a paid fee, change the photo,
+and download and check the admit card once a seat is allocated, and see their marks. To work on it with live reload, run the stack and
 `pnpm --filter @ph/web dev` (http://localhost:5173, API calls go to :8080).
 
 ```sh

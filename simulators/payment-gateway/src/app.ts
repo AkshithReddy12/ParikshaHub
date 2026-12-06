@@ -54,6 +54,11 @@ export interface SimulatorOptions {
   readonly fetch?: typeof fetch;
   /** Wall clock in ms, for signature timestamps. */
   readonly nowMs?: () => number;
+  /**
+   * Where a browser goes back to after paying, like a real gateway's return URL: the page links to
+   * `{returnUrl}?orderId=…`. Without it the pay step answers JSON only.
+   */
+  readonly returnUrl?: string;
 }
 
 export interface Simulator {
@@ -70,6 +75,12 @@ interface Refund {
   amountPaise: number;
   status: 'CONFIRMED' | 'PENDING';
 }
+
+const escapeHtml = (text: string): string =>
+  text.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
+  );
 
 export function buildSimulator(options: SimulatorOptions): Simulator {
   const { logger } = options;
@@ -180,6 +191,19 @@ export function buildSimulator(options: SimulatorOptions): Simulator {
         if (faults.timeout) {
           await hang();
           res.status(504).json({ error: 'gateway timeout' });
+          return;
+        }
+        // A browser's form post gets a page with a link back to the platform; API clients get JSON.
+        if (options.returnUrl && req.accepts(['json', 'html']) === 'html') {
+          const back = new URL(options.returnUrl);
+          back.searchParams.set('orderId', order.orderId);
+          res
+            .type('html')
+            .send(
+              `<!doctype html><meta charset="utf-8"><title>Payment gateway (simulator)</title>` +
+                `<h1>Payment received</h1><p>Order ${escapeHtml(order.orderId)}: ${escapeHtml(order.status)}</p>` +
+                `<p><a href="${escapeHtml(back.toString())}">Return to ParikshaHub</a></p>`,
+            );
           return;
         }
         res.json({ orderId: order.orderId, status: order.status });

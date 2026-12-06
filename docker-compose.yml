@@ -121,6 +121,7 @@ services:
       NOTIFICATION_URL: http://notification:3015
       SIMULATOR_URL_PAYMENT: http://sim-payment-gateway:8090
       WEB_DIST: /app/web                # the demo web app (apps/web), on the API's origin
+      WEB_CONNECT_SRC: ${S3_PUBLIC_ENDPOINT:-http://localhost:8333}   # the browser PUTs uploads there
       SEED_DEMO_USERS: "true"
       DEMO_PASSWORD: ${DEMO_PASSWORD:-parikshahub-demo}
     ports: ["127.0.0.1:8080:8080"]   # this machine only; the demo publishes Caddy alone
@@ -400,6 +401,7 @@ services:
       PORT: 8090
       PAYMENT_CALLBACK_URL: http://gateway:8080/api/v1/callbacks/payment
       SIM_TIMEOUT_MS: ${SIM_TIMEOUT_MS:-5000}
+      SIM_RETURN_URL: ${SIM_RETURN_URL:-http://localhost:8080/me/fees}
     ports: ["127.0.0.1:8090:8090"]
     healthcheck:
       <<: *hc

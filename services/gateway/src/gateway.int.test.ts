@@ -531,13 +531,20 @@ describe('gateway (needs the Postgres container)', () => {
     writeFileSync(path.join(dir, 'assets', 'index-abc.js'), 'console.log(1)');
     writeFileSync(path.join(dir, 'favicon.svg'), '<svg/>');
     try {
-      const app = gateway({ WEB_DIST: dir });
+      const app = gateway({
+        WEB_DIST: dir,
+        WEB_CONNECT_SRC: 'http://localhost:8333/, https://files.example.test',
+      });
       const html = { accept: 'text/html,application/xhtml+xml' };
       for (const url of ['/', '/login', '/check/abc', '/admin/allocation/runs/1']) {
         const page = await inject(app, { url, headers: html });
         expect(page.statusCode, url).toBe(200);
         expect(page.body).toContain('<title>web</title>');
         expect(page.headers['content-security-policy']).toMatch(/script-src 'self'/);
+        // Uploads go straight to the object store's public address, and nowhere else.
+        expect(page.headers['content-security-policy']).toContain(
+          "connect-src 'self' http://localhost:8333 https://files.example.test;",
+        );
         expect(page.headers['cache-control']).toBe('no-cache');
       }
       const asset = await inject(app, { url: '/assets/index-abc.js' });

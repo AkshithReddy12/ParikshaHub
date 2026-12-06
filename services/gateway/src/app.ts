@@ -295,7 +295,7 @@ export function buildGateway(deps: GatewayDeps): Express {
       }
 
       // -------------------------------------------------------------- Web app (apps/web)
-      if (config.WEB_DIST) serveWebApp(app, config.WEB_DIST);
+      if (config.WEB_DIST) serveWebApp(app, config.WEB_DIST, config.WEB_CONNECT_SRC);
     },
   );
 }
@@ -305,19 +305,21 @@ export function buildGateway(deps: GatewayDeps): Express {
  * not an API path and asks for HTML gets index.html, so the browser's router can show deep links. Pages carry a
  * strict Content-Security-Policy: scripts, styles and API calls from this origin only.
  */
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self'",
-  "img-src 'self' data: blob:",
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join('; ');
+const csp = (connect: readonly string[]) =>
+  [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data: blob:",
+    ["connect-src 'self'", ...connect].join(' '),
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
 
-function serveWebApp(app: Express, dir: string): void {
+function serveWebApp(app: Express, dir: string, connect: readonly string[]): void {
+  const CSP = csp(connect);
   const root = path.resolve(dir);
   app.use(
     '/assets',

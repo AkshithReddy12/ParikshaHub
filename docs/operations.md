@@ -80,6 +80,8 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `S3_BUCKET_ALLOCATION` / `ALLOCATION_CHUNK_SIZE` (allocation-worker) | `ph-allocation` / `5000` placements per transaction | same |
 | `WEB_DIST` (gateway) | `/app/web` (the built `apps/web`, copied into the image): served on the API's origin with deep links to `index.html` and a strict CSP; unset = API only | same; Caddy forwards everything to the gateway and adds `Strict-Transport-Security` and `Permissions-Policy` (`deploy/aws/Caddyfile`) |
 | `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
+| `WEB_CONNECT_SRC` (gateway) | `http://localhost:8333` (`S3_PUBLIC_ENDPOINT`): extra origins, comma-separated, the web app may call (the CSP `connect-src`); the browser uploads photos and documents straight to presigned URLs there | `https://files.<host>` |
+| `SIM_RETURN_URL` (payment simulator) | `http://localhost:8080/me/fees`: the checkout page links the browser back here with `?orderId=` after paying; unset = JSON only | `https://<host>/me/fees` |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.
 

@@ -48,6 +48,20 @@ export const gatewayEnvSchema = baseEnvSchema
       SIMULATOR_URL_DEPARTMENT: url.optional(),
       /** The built web app (apps/web/dist) to serve on this origin; the API alone when unset. */
       WEB_DIST: z.string().min(1).optional(),
+      /**
+       * Origins the web app may call besides its own (comma-separated): the object store's public address, where the
+       * browser PUTs uploads to presigned URLs.
+       */
+      WEB_CONNECT_SRC: z
+        .string()
+        .optional()
+        .transform((v) =>
+          (v ?? '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        )
+        .pipe(z.array(z.url({ protocol: /^https?$/ }).transform((u) => new URL(u).origin))),
       /** Create one login per role on start (local and demo only). */
       SEED_DEMO_USERS: z.stringbool().default(false),
       DEMO_PASSWORD: z.string().min(10).optional(),
