@@ -99,10 +99,12 @@ function Explain({ run }: { run: Run }) {
 function Decide({ run }: { run: Run }) {
   const token = useToken();
   const queries = useQueryClient();
-  const action = useAction();
+  // One key per decision: an approve that timed out after it was applied, then a discard, is two requests.
+  const actions = { approve: useAction(), discard: useAction() };
   const [asked, setAsked] = useState<'approve' | 'discard' | null>(null);
+  const action = actions[asked ?? 'approve'];
   const decide = (what: 'approve' | 'discard') =>
-    void action
+    void actions[what]
       .run((key) =>
         api(`/admin/allocation/runs/${run.runId}/${what}`, {
           token,
@@ -110,8 +112,9 @@ function Decide({ run }: { run: Run }) {
           headers: { 'idempotency-key': key },
         }).then(() => undefined),
       )
-      .then(async () => {
-        setAsked(null);
+      .then(async (done) => {
+        // A failed request keeps the question open, with its error, to try again or go back.
+        if (done) setAsked(null);
         await queries.invalidateQueries({ queryKey: ['run', token, run.runId] });
         await queries.invalidateQueries({ queryKey: ['runs', token] });
       });

@@ -251,10 +251,24 @@ describe('controller helpers', () => {
       cards: {},
       ...over,
     });
-    expect(cardsDone(p({ releasedAt: null }))).toEqual({ ready: 0, working: false });
-    expect(cardsDone(p({ cards: { READY: 1, QUEUED: 2 } }))).toEqual({ ready: 1, working: true });
-    expect(cardsDone(p({ cards: { READY: 2 }, failed: 1 }))).toEqual({ ready: 2, working: false });
+    expect(cardsDone(p({ releasedAt: null }))).toEqual({ ready: 0, working: false, missing: 3 });
+    expect(cardsDone(p({ cards: { READY: 1, QUEUED: 2 } }))).toEqual({
+      ready: 1,
+      working: true,
+      missing: 0,
+    });
+    expect(cardsDone(p({ cards: { READY: 2 }, failed: 1 }))).toEqual({
+      ready: 2,
+      working: false,
+      missing: 0,
+    });
     // Released, but the jobs not yet made: still working.
-    expect(cardsDone(p({ cards: {} }))).toEqual({ ready: 0, working: true });
+    expect(cardsDone(p({ cards: {} }))).toEqual({ ready: 0, working: true, missing: 3 });
+    // A seated candidate with no card on the way is counted, not waited for: the page stops asking.
+    expect(cardsDone(p({ cards: { READY: 2, SUPERSEDED: 1 } }))).toEqual({
+      ready: 2,
+      working: false,
+      missing: 1,
+    });
   });
 });

@@ -53,7 +53,7 @@ export function AdmitCards() {
   if (progress.isPending) return <Loading what="admit-card progress" />;
   if (progress.error) return <ErrorText error={progress.error} />;
   const p = progress.data;
-  const { ready, working } = cardsDone(p);
+  const { ready, working, missing } = cardsDone(p);
 
   return (
     <section>
@@ -65,6 +65,13 @@ export function AdmitCards() {
             : `Not released. ${p.seated.toLocaleString('en-IN')} candidates are seated.`}{' '}
           {working && <Badge tone="info">Drawing cards</Badge>}
         </p>
+        {p.releasedAt && !working && missing > 0 && (
+          <p className="muted">
+            {missing} seated candidates have no card and none on the way (for example a seat just
+            withdrawn or a centre not yet published to admit cards). Releasing again draws the
+            missing ones.
+          </p>
+        )}
         {p.failed > 0 && (
           <p className="error">
             {p.failed} cards could not be drawn (usually an unreadable photo). They are drawn again

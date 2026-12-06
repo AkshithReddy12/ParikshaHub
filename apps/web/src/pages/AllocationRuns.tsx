@@ -100,10 +100,26 @@ export function AllocationRuns() {
 function StartRun({ runs }: { runs: AllocationRun[] }) {
   const token = useToken();
   const queries = useQueryClient();
-  const action = useAction();
+  // One key per kind of run, so a retry of one is never read as a request for another.
+  const actions = {
+    base: useAction(),
+    resolve: useAction(),
+    relocate: useAction(),
+    verify: useAction(),
+  };
+  const [last, setLast] = useState<keyof typeof actions>('base');
+  const busy = Object.values(actions).some((a) => a.busy);
   const can = runsToStart(runs);
-  const start = (body: Record<string, boolean>) =>
-    void action
+  const BODY = {
+    base: {},
+    resolve: { resolveExceptions: true },
+    relocate: { relocateCancelled: true },
+    verify: { verifyOnly: true },
+  } as const;
+  const start = (kind: keyof typeof actions) => {
+    setLast(kind);
+    const body = BODY[kind];
+    void actions[kind]
       .run((key) =>
         api('/admin/allocation/runs', {
           token,
@@ -112,36 +128,29 @@ function StartRun({ runs }: { runs: AllocationRun[] }) {
         }).then(() => undefined),
       )
       .then(() => queries.invalidateQueries({ queryKey: ['runs', token] }));
+  };
 
   return (
     <div className="card">
       <h2>Start a run</h2>
       <div className="row">
         {can.base && (
-          <button type="button" disabled={action.busy} onClick={() => start({})}>
+          <button type="button" disabled={busy} onClick={() => start('base')}>
             Start the base run
           </button>
         )}
         {can.resolve && (
-          <button
-            type="button"
-            disabled={action.busy}
-            onClick={() => start({ resolveExceptions: true })}
-          >
+          <button type="button" disabled={busy} onClick={() => start('resolve')}>
             Seat the exceptions
           </button>
         )}
         {can.relocate && (
-          <button
-            type="button"
-            disabled={action.busy}
-            onClick={() => start({ relocateCancelled: true })}
-          >
+          <button type="button" disabled={busy} onClick={() => start('relocate')}>
             Relocate from cancelled centres
           </button>
         )}
         {can.verify && (
-          <button type="button" disabled={action.busy} onClick={() => start({ verifyOnly: true })}>
+          <button type="button" disabled={busy} onClick={() => start('verify')}>
             Verify the base run
           </button>
         )}
@@ -151,7 +160,7 @@ function StartRun({ runs }: { runs: AllocationRun[] }) {
         approval: nothing reaches candidates until you approve it. A verification recomputes the
         base run and compares the result.
       </p>
-      <ErrorText error={action.error} />
+      <ErrorText error={actions[last].error} />
     </div>
   );
 }

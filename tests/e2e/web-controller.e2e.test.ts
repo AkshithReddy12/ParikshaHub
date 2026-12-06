@@ -72,13 +72,20 @@ describe('web app: exam controller screens', () => {
     expect(await page.getByRole('button', { name: /Approve run/ }).count()).toBe(0);
     await page.getByRole('link', { name: '← All runs' }).click();
 
-    // 2. A resolution run (nothing to resolve in this sample): computed, then discarded on its page.
+    // 2. A resolution run (nothing to resolve in this sample): computed, then discarded on its page. It is discarded,
+    // not approved, on purpose: approving publishes seats the board administrator's test and any rerun depend on, and
+    // Scenarios 2 and 3 already approve runs through the same API. The approve step's wording is checked here.
     await page.getByRole('button', { name: 'Seat the exceptions' }).click();
     const resolution = newestRow(page, 'Exception resolution', 'Computed');
     await resolution.waitFor({ timeout: 30_000 });
     await resolution.getByRole('link').click();
     await page.getByText('Computed and waiting for approval').waitFor();
     await page.getByRole('heading', { name: 'Who moves' }).waitFor();
+    await page.getByRole('button', { name: /^Approve run \d+$/ }).click();
+    expect(
+      await page.getByText(/^Approving publishes \d+ seats .* It cannot be undone\.$/).isVisible(),
+    ).toBe(true);
+    await page.getByRole('button', { name: 'Back' }).click();
     await page.getByRole('button', { name: /^Discard run \d+$/ }).click();
     expect(await page.getByText('Discarding rolls the run back').isVisible()).toBe(true);
     await page.getByRole('button', { name: 'Yes, discard it' }).click();

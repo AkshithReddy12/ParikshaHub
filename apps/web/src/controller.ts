@@ -46,11 +46,17 @@ export function runsToStart(runs: readonly AllocationRun[]) {
 export const awaitsApproval = (run: Pick<AllocationRun, 'status' | 'verifyOf'>): boolean =>
   run.status === 'COMPUTED' && !run.verifyOf;
 
-/** Cards drawn so far out of the seated candidates, and whether the release is still working. */
-export function cardsDone(p: CardProgress): { ready: number; working: boolean } {
+/**
+ * Cards drawn so far, whether the release is still drawing (a card waiting or being drawn, or a release whose jobs
+ * are not made yet), and how many seated candidates have no card and none on the way: shown as a number, not polled
+ * for, since some never get one (a seat withdrawn, a venue not yet known).
+ */
+export function cardsDone(p: CardProgress): { ready: number; working: boolean; missing: number } {
   const ready = p.cards.READY ?? 0;
-  const working = (p.cards.PENDING ?? 0) + (p.cards.QUEUED ?? 0) + (p.cards.GENERATING ?? 0) > 0;
-  return { ready, working: p.releasedAt !== null && (working || ready + p.failed < p.seated) };
+  const inFlight = (p.cards.PENDING ?? 0) + (p.cards.QUEUED ?? 0) + (p.cards.GENERATING ?? 0);
+  const anyCard = Object.values(p.cards).some((n) => (n ?? 0) > 0);
+  const working = p.releasedAt !== null && (inFlight > 0 || (!anyCard && p.seated > 0));
+  return { ready, working, missing: Math.max(0, p.seated - ready - p.failed - inFlight) };
 }
 
 /** A candidate id shortened for a table (the full id is in the link and the title). */
