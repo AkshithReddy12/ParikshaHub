@@ -72,7 +72,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | `allocation.runs` | allocation | allocation-worker | `RunAllocation`, `PublishAllocations` | 1 | 30 s ×3 | `allocation.runs.dlq` | One run per exam at a time (Postgres session advisory lock held for the job). Resumable: chunks commit with the run's progress |
 | `cards.priority` | admitcard (projections, and the gap checker's resends) | card-worker (dedicated consumer and channel) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.priority.dlq` | Reissues: photo change, reallocation, corrected details (Scenario 5). Its own consumer means a reissue never waits behind the bulk backlog (FR-CARD-008); a lost reissue job is resent here, not on `cards.bulk` |
 | `cards.bulk` | admitcard (release and gap checker) | card-worker | `GenerateCard` | 4 (`CARD_BULK_PREFETCH`) | 5 s, 30 s, 5 min | `cards.bulk.dlq` | Bulk release. A worker killed mid-card loses nothing: the unacked message is redelivered and overwrites the same key |
-| `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 (`INGEST_PREFETCH`) | 5 s, 30 s, 5 min | `scan.ingest.dlq` | One job per logical sheet, sent when the sheet is first received. Corrupt image → quarantine, not retry |
+| `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 (`INGEST_PREFETCH`) | 5 s, 30 s, 5 min | `scan.ingest.dlq` | One job per logical sheet, sent when the sheet is first received. Corrupt image → quarantine on the first attempt, not retry (Scenario 16) |
 | `scoring.chunks` | evaluation | scoring-worker | `ScoreChunk`, `Normalise` | 1 | 10 s, 1 min, 5 min | `scoring.chunks.dlq` | 1,000 sheets per chunk (`SCORING_CHUNK_SIZE`); `Normalise` once a saga's runs are complete |
 | `notify.whatsapp` | notification | whatsapp-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.whatsapp.dlq` | Token bucket in Redis |
 | `notify.sms` | notification | sms-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.sms.dlq` | 100/s shared token bucket |
@@ -190,7 +190,8 @@ photo, date of birth or ID number.
 |---|---|---|---|
 | `BatchCommitted` | 1.0 | `hubId, batchId, sessionId, manifestCount, acceptedCount, pendingCount, quarantinedCount, conflictCount, complete` (by the state of each entry's sheet at commit: provisional while `pendingCount` > 0; the session view is the live answer) | (admin) |
 | `SheetAccepted` | 1.0 | `sheetId, examId, shiftId, rollNo, sheetSerial, sha256, objectKey, responses[150], readable: boolean, unreadableReason?` | evaluation |
-| `SheetQuarantined` | 1.0 | `hubId, batchId, sheetKey, reason, objectKey` | (alerts) |
+| `SheetQuarantined` | 1.0 | `hubId, batchId, sheetKey, reason, objectKey`. Aggregate `AnswerSheet`/`sheetId`, version = the scan number | notification (operator alert) |
+| `SheetQuarantineCleared` | 1.0 | `hubId, batchId, sheetKey` (the rescan's hub and batch). Aggregate `AnswerSheet`/`sheetId`, version = the accepted scan's number (2 or more). Written with that scan's `SheetAccepted`: only a quarantined scan is ever replaced, so every earlier scan of the sheet is cleared | notification (resolves the alert) |
 | `SheetFlagged` | 1.0 | `examId, shiftId, rollNo?, sheetId? (absent for MISSING_SHEET_SUSPECTED), flag (ABSENT_WITH_SHEET / CHECKSUM_CONFLICT / MISSING_SHEET_SUSPECTED), detail` | evaluation |
 | `AttendanceRecorded` | 1.0 | `examId, shiftId, rollNo, status, effectiveAt, recordId, conflictOpen, version` | evaluation |
 
@@ -226,6 +227,13 @@ The notification service consumes `AllocationChanged` (built with Scenario 3): e
 seat creates one notification, id `{examId}:{candidateId}:AllocationChanged:{allocationVersion}` (FR-NOT-003; a
 version older than one already notified is skipped), so a redelivered
 or replayed event never notifies twice. Until the WhatsApp and SMS adapters (Scenario 13) it goes to a log sink.
+
+It also keeps the operator alerts (built with Scenario 16). `SheetQuarantined` adds the sheet to the alert of its hub
+and batch (`ops_alert`, one per `(kind, hub, batch)`), keyed by sheet and scan number, so a redelivery adds nothing;
+a sheet new to the alert opens it again and clears its acknowledgement. `SheetQuarantineCleared` resolves every earlier
+scan of the sheet; the alert is `RESOLVED` when none is left open. A clear that overtakes its quarantine is kept
+(`sheet_cleared`), and the late quarantine is filed already resolved. Both take a per-sheet advisory lock, so the two
+never miss each other.
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|

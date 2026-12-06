@@ -58,12 +58,13 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
       }),
     ),
     { prefix: '/me/marks', upstream: config.EVALUATION_URL, access: candidate },
-    // notification: a candidate's notifications (controller and board admins; support and checks)
-    {
-      prefix: '/admin/notifications',
+    // notification: a candidate's notifications (support and checks) and operator alerts, for the controller and
+    // board admins
+    ...['/admin/notifications', '/admin/alerts'].map((prefix): UpstreamRoute => ({
+      prefix,
       upstream: config.NOTIFICATION_URL,
       access: ['CONTROLLER', 'BOARD_ADMIN'],
-    },
+    })),
     // public-read: the admit-card QR check, for anyone (no photo, DOB or ID details; D-07), rate-limited per client
     {
       prefix: '/public/qr',

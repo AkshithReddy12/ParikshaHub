@@ -335,6 +335,30 @@ recognition data is missing is accepted but marked `readable = false` (manual re
 redelivery of a finished sheet does nothing. Try it: `docker compose kill ingest-worker` during an upload, then
 `docker compose up -d ingest-worker`.
 
+### 4.1 Corrupt sheet image (Scenario 16)
+
+A sheet whose stored image no longer matches its checksum, or cannot be decoded, is quarantined on the first attempt
+(no retry: reading it again gives the same bytes). The worker moves on to the next job, so the rest of the batch is
+not held up, and nothing goes to `scan.ingest.dlq`. `SheetQuarantined` names the hub, batch, sheet and reason, and the
+notification service files it on the alert for that hub and batch (§8).
+
+Runbook:
+
+1. `GET /api/v1/admin/alerts?status=OPEN` (controller or board admin) lists open alerts, newest first, each with its
+   hub, batch, and every quarantined sheet with its key, reason and image object key.
+2. `POST /api/v1/admin/alerts/{id}/ack` records who is handling it.
+3. Ask the hub to rescan the sheets named. A rescan can go in any batch: it replaces the quarantined scan (the old one
+   is kept in `sheet_scan_history`) and is ingested once more.
+4. Each accepted rescan resolves its sheet on the alert (`SheetQuarantineCleared`); the alert is `RESOLVED` when every
+   sheet on it is, and the original batch's session turns `complete`. A rescan that is corrupt too is added to the
+   rescan batch's own alert and stays open until a later scan is accepted.
+
+Sample measurements (30 sheets, 1 corrupt, through the stack; `tests/e2e/scenario16-quarantine.e2e.test.ts`):
+all 30 read within 1.9 s of the upload starting, the alert visible through the gateway 0.06 s later. In `services/scanning/src/quarantine.int.test.ts` (30 sheets, one cut short and one damaged in storage,
+one worker taking one job at a time in upload order) both are quarantined on the first attempt and all 28 others are
+accepted, none retried. At 9 lakh sheets a quarantine costs one job like any other sheet; alerts are one row per batch,
+so a hub with a broken scanner gives one alert per batch, not one per sheet.
+
 The simulated hub (`simulators/hub`) draws sample sheets with known answers and can cut an upload partway. The scanner's
 recognition result travels in the PNG (a `ph-omr` text chunk); optical mark recognition itself is out of scope.
 
@@ -419,7 +443,17 @@ _TODO: outbox/inbox, constraints, reconciliation jobs and the invariant checker,
 
 ## 8. Monitoring and alerts
 
-_TODO: metrics and alert thresholds from NFR-OPS-003/004._
+_TODO: metrics and alert thresholds from NFR-OPS-003/004 for the rest._
+
+Operator alerts are kept by the notification service (`ops_alert`), read with `GET /api/v1/admin/alerts` and
+acknowledged with `POST /api/v1/admin/alerts/{id}/ack`. Each new alert sheet is also logged at `error` level with
+`alert` set (the stand-in for paging: in production a log-based alarm on that field pages the on-call operator).
+
+| Alert | Raised by | Names | Clears when | Built |
+|---|---|---|---|---|
+| `SHEET_QUARANTINED` | `SheetQuarantined` (corrupt image, FR-SCAN-005) | hub, batch, each sheet and reason | every sheet on it has an accepted rescan | yes (Scenario 16) |
+| DLQ not empty | queue depth | queue | the DLQ is replayed or drained | later |
+| `MISSING_SHEET_SUSPECTED` | attendance without a sheet (FR-SCAN-008) | exam, shift, roll | the sheet arrives | later |
 
 ## 9. Production shape (beyond the demo)
 

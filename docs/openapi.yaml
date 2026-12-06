@@ -986,6 +986,37 @@ paths:
                         channel: { type: string, enum: [LOG] }
                         data: { type: object }
                         createdAt: { type: string, format: date-time }
+  /admin/alerts:
+    get:
+      tags: [Admin]
+      summary: Operator alerts, newest first (controller, board admin)
+      description: |
+        One alert per hub and batch with quarantined sheets (FR-SCAN-005), naming each sheet and why. OPEN while a sheet
+        waits for a rescan; RESOLVED once a rescan of each is accepted. `?status=OPEN` is the work list.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [OPEN, RESOLVED] } }
+        - { name: hubId, in: query, schema: { type: string } }
+        - { name: batchId, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/OpsAlert' } }
+        '422': { description: 'Bad filter' }
+  /admin/alerts/{alertId}/ack:
+    post:
+      tags: [Admin]
+      summary: Acknowledge an alert (controller, board admin)
+      description: The first acknowledgement stands; a sheet added to the alert later clears it.
+      parameters: [{ name: alertId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: 'The alert', content: { application/json: { schema: { $ref: '#/components/schemas/OpsAlert' } } } }
+        '404': { description: 'ALERT_NOT_FOUND' }
   /admin/admit-cards/release:
     post:
       tags: [Admin]
@@ -1493,6 +1524,32 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   schemas:
+    OpsAlert:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [SHEET_QUARANTINED] }
+        hubId: { type: string }
+        batchId: { type: string }
+        status: { type: string, enum: [OPEN, RESOLVED] }
+        openSheets: { type: integer }
+        sheets:
+          type: array
+          items:
+            type: object
+            properties:
+              sheetId: { type: string, format: uuid }
+              scanNo: { type: integer }
+              sheetKey: { type: string }
+              reason: { type: string }
+              objectKey: { type: string }
+              quarantinedAt: { type: string, format: date-time }
+              resolvedAt: { type: [string, 'null'], format: date-time }
+        openedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        resolvedAt: { type: [string, 'null'], format: date-time }
+        acknowledgedBy: { type: [string, 'null'], format: uuid }
+        acknowledgedAt: { type: [string, 'null'], format: date-time }
     Error:
       type: object
       required: [error]

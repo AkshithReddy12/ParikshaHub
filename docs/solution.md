@@ -403,7 +403,9 @@ _TODO — updated as each scenario lands._
 | 7 | Upload breaks and resumes; batch uploaded twice: sheets = manifest, no duplicate sheet or scoring job | done | `services/scanning/src/scanning.int.test.ts` (upload cut and resumed, batch twice under the same and a new id, another image for a sheet, wrong checksums and another hub, ingest worker killed halfway, duplicate job, corrupt image quarantined), `services/scanning/src/omr.test.ts`, `tests/e2e/scenario7-scanning.e2e.test.ts` (whole stack) | — |
 | 8–9 | | not started | | |
 | 10 | Revised key (3 answers changed, 1 dropped): the shift re-scored once against the new version, normalisation recomputed, each candidate's explanation lists the 4 questions and the mark change | done | `services/evaluation/src/scoring.test.ts` (marking rules, changed questions, normalisation arithmetic against hand-worked and floating-point values), `services/evaluation/src/evaluation.int.test.ts` (3 shifts of 30 sheets: provisional keys published together, revision of one shift with the scoring worker killed halfway, duplicate chunk job, normalisation versions, every S1 candidate's explanation, a late sheet, refusals), `tests/e2e/scenario10-keys.e2e.test.ts` (whole stack: hub upload → ingest → evaluation → scoring-worker) | — |
-| 11–18 | | not started | | |
+| 11–15 | | not started | | |
+| 16 | Corrupt sheet image: quarantined, later sheets processed, an alert names the hub and batch | done (sample size) | `services/scanning/src/quarantine.int.test.ts` (30 sheets, one cut short and one damaged in storage: both quarantined on the first attempt, the 28 others accepted in order, nothing retried or dead-lettered, rescans clear them), `services/notification/src/alerts.int.test.ts` (one alert per hub and batch, redelivery, resolve on rescans, clear before quarantine, a rescan quarantined again, a clear racing its quarantine, acknowledgement, roles), `tests/e2e/scenario16-quarantine.e2e.test.ts` (whole stack: upload → quarantine → alert → acknowledge → rescan → resolved) | — |
+| 17–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
@@ -448,6 +450,9 @@ _TODO — updated as each scenario lands._
   yet the marks file (`marksObjectKey` comes with the results service). A sheet arriving after the last normalisation
   is scored at once but is only normalised by the next key publication or `POST /admin/normalisation`. A normalisation
   writes all of its `normalised_mark` rows in one transaction (9 lakh rows for a full exam; not tried at that size).
+- Corrupt sheets (Scenario 16): alerts are stored and logged at `error` level, not paged; a production log alarm or
+  pager adapter is not built. Only quarantined sheets raise alerts so far (DLQ depth and missing sheets come later).
+  An alert lists every sheet of its batch, so its size grows with the number of corrupt sheets in one batch.
 
 ## 10. Use of AI
 
