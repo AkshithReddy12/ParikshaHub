@@ -48,6 +48,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install the browser for the web app tests
+        run: pnpm exec playwright install --with-deps chromium
       - name: Start the whole stack and wait for health
         run: pnpm run up
       - run: pnpm test:e2e

@@ -78,6 +78,7 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `SEED_DEMO_CATALOG` (catalog) | `true`: 30 districts, 450 centres, 3 shifts, 200 to 1,200 seats per centre-shift, 30 ground-floor seats of which 10 scribe slots, proximity policy v1 | same |
 | `NOTIFICATION_QUEUE` (notification) | `notification.events` | same |
 | `S3_BUCKET_ALLOCATION` / `ALLOCATION_CHUNK_SIZE` (allocation-worker) | `ph-allocation` / `5000` placements per transaction | same |
+| `WEB_DIST` (gateway) | `/app/web` (the built `apps/web`, copied into the image): served on the API's origin with deep links to `index.html` and a strict CSP; unset = API only | same; Caddy forwards everything to the gateway and adds `Strict-Transport-Security` and `Permissions-Policy` (`deploy/aws/Caddyfile`) |
 | `SIM_TIMEOUT_MS` | `5000`: how long the simulator holds a "timed out" checkout before answering 504 | same |
 
 Start-up validates every variable with zod and refuses to start on a missing or malformed value.

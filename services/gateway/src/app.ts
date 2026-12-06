@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http';
+import path from 'node:path';
 import {
   HttpError,
   childSpan,
@@ -15,7 +16,7 @@ import {
   type Identity,
   type Role,
 } from '@ph/platform';
-import type { Express, Request, RequestHandler } from 'express';
+import express, { type Express, type Request, type RequestHandler } from 'express';
 import { rateLimit, type Options as RateLimitOptions } from 'express-rate-limit';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import type { Redis } from 'ioredis';
@@ -292,6 +293,61 @@ export function buildGateway(deps: GatewayDeps): Express {
           : [];
         app.use(`${API}${route.prefix}`, ...limits, authorize, proxy);
       }
+
+      // -------------------------------------------------------------- Web app (apps/web)
+      if (config.WEB_DIST) serveWebApp(app, config.WEB_DIST);
     },
   );
+}
+
+/**
+ * The built web app, on the API's own origin (no CORS). Hashed assets are cached for a year; any other GET that is
+ * not an API path and asks for HTML gets index.html, so the browser's router can show deep links. Pages carry a
+ * strict Content-Security-Policy: scripts, styles and API calls from this origin only.
+ */
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data: blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+function serveWebApp(app: Express, dir: string): void {
+  const root = path.resolve(dir);
+  app.use(
+    '/assets',
+    express.static(path.join(root, 'assets'), {
+      immutable: true,
+      maxAge: '365d',
+      setHeaders: (res) => res.setHeader('x-content-type-options', 'nosniff'),
+      fallthrough: true,
+      index: false,
+    }),
+  );
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    // Express matches routes without regard to case, so /API/v1 is the API too.
+    const lower = req.path.toLowerCase();
+    if (lower === API || lower.startsWith(`${API}/`) || lower.startsWith('/assets/')) {
+      return next();
+    }
+    // A static file at the top (favicon.svg, robots.txt), else the app's page for any route it may own.
+    const file = path.join(root, path.normalize(req.path));
+    const isTopLevelFile = /^\/[\w.-]+\.\w+$/.test(req.path) && file.startsWith(root);
+    if (!isTopLevelFile && !req.accepts('html')) return next();
+    res.set({
+      'content-security-policy': CSP,
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'cache-control': 'no-cache',
+    });
+    res.sendFile(isTopLevelFile ? file : path.join(root, 'index.html'), (err) => {
+      if (err && !res.headersSent) next();
+    });
+  });
 }

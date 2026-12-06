@@ -2,16 +2,13 @@
 # or <elastic-ip-with-dashes>.sslip.io when no domain is available.
 {$PUBLIC_HOST} {
 	encode gzip
-	# API, simulator callbacks and public endpoints go to the gateway (edge bundle).
-	handle /api/* {
-		reverse_proxy edge:8080
+	# HTTPS only from here on, and no browser features the app does not use. The gateway sets the page's CSP.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 	}
-	# The React build is served as static files.
-	handle {
-		root * /srv/web
-		try_files {path} /index.html
-		file_server
-	}
+	# Everything goes to the gateway (edge bundle): the API under /api, and the web app it serves (WEB_DIST).
+	reverse_proxy edge:8080
 }
 
 # Presigned object downloads and uploads (admit cards, photos, documents). Caddy keeps the original Host header,

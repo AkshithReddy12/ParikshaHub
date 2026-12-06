@@ -409,6 +409,10 @@ _TODO — updated as each scenario lands._
 
 ## 9. Known bugs and limitations
 
+- Web app (`apps/web`): a demo front end, built role by role. This version has sign-in, registration, role menus and
+  the public QR check (paste the code's text; no camera scanning). Screens for each role's work follow; until then
+  they show as "coming soon". The session token is kept in the tab's `sessionStorage` (cleared when the tab closes;
+  the page's CSP allows scripts from its own origin only).
 - Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval") and
   `ApplicationCorrected` changes to preferences are not built yet. Exceptions are resolved by a resolution run
   (nearest free seat), not one by one by an administrator.

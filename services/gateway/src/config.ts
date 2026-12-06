@@ -46,6 +46,8 @@ export const gatewayEnvSchema = baseEnvSchema
       SIMULATOR_URL_WHATSAPP: url.optional(),
       SIMULATOR_URL_HUB: url.optional(),
       SIMULATOR_URL_DEPARTMENT: url.optional(),
+      /** The built web app (apps/web/dist) to serve on this origin; the API alone when unset. */
+      WEB_DIST: z.string().min(1).optional(),
       /** Create one login per role on start (local and demo only). */
       SEED_DEMO_USERS: z.stringbool().default(false),
       DEMO_PASSWORD: z.string().min(10).optional(),

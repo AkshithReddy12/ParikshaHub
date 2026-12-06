@@ -31,3 +31,5 @@ minimumReleaseAgeExclude:
   - '@smithy/credential-provider-imds@4.6.0'
   - '@smithy/signature-v4@5.7.6'
   - '@smithy/types@4.21.0'
+  - '@tanstack/query-core@5.108.5'
+  - '@tanstack/react-query@5.108.5'
