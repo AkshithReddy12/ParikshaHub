@@ -543,6 +543,7 @@ describe('gateway (needs the Postgres container)', () => {
       const asset = await inject(app, { url: '/assets/index-abc.js' });
       expect(asset.statusCode).toBe(200);
       expect(asset.headers['cache-control']).toMatch(/max-age=31536000.*immutable/);
+      expect(asset.headers['x-content-type-options']).toBe('nosniff');
       expect((await inject(app, { url: '/favicon.svg' })).statusCode).toBe(200);
       // Not files or pages: a missing asset, an API path, a non-GET.
       expect((await inject(app, { url: '/assets/missing.js' })).statusCode).toBe(404);
@@ -552,6 +553,10 @@ describe('gateway (needs the Postgres container)', () => {
       const api = await inject(app, { url: '/api/v1/nope', headers: html });
       expect(api.statusCode).toBe(404);
       expect(api.json<{ error: { code: string } }>().error.code).toBe('NOT_FOUND');
+      // Routes match without regard to case, so this is the API too, never the app's page.
+      const upper = await inject(app, { url: '/API/V1/nope', headers: html });
+      expect(upper.statusCode).toBe(404);
+      expect(upper.headers['content-type']).toMatch(/json/);
       expect((await inject(app, { method: 'POST', url: '/login' })).statusCode).toBe(404);
       // Without WEB_DIST the gateway is the API alone.
       expect((await inject(gateway(), { url: '/', headers: html })).statusCode).toBe(404);

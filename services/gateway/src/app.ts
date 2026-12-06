@@ -324,13 +324,16 @@ function serveWebApp(app: Express, dir: string): void {
     express.static(path.join(root, 'assets'), {
       immutable: true,
       maxAge: '365d',
+      setHeaders: (res) => res.setHeader('x-content-type-options', 'nosniff'),
       fallthrough: true,
       index: false,
     }),
   );
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-    if (req.path === API || req.path.startsWith(`${API}/`) || req.path.startsWith('/assets/')) {
+    // Express matches routes without regard to case, so /API/v1 is the API too.
+    const lower = req.path.toLowerCase();
+    if (lower === API || lower.startsWith(`${API}/`) || lower.startsWith('/assets/')) {
       return next();
     }
     // A static file at the top (favicon.svg, robots.txt), else the app's page for any route it may own.
