@@ -354,7 +354,7 @@ Runbook:
    rescan batch's own alert and stays open until a later scan is accepted.
 
 Sample measurements (30 sheets, 1 corrupt, through the stack; `tests/e2e/scenario16-quarantine.e2e.test.ts`):
-all 30 read in 1.9 s from the end of the upload, the alert visible through the gateway 0.06 s later. In `services/scanning/src/quarantine.int.test.ts` (30 sheets, one cut short and one damaged in storage,
+all 30 read within 1.9 s of the upload starting, the alert visible through the gateway 0.06 s later. In `services/scanning/src/quarantine.int.test.ts` (30 sheets, one cut short and one damaged in storage,
 one worker taking one job at a time in upload order) both are quarantined on the first attempt and all 28 others are
 accepted, none retried. At 9 lakh sheets a quarantine costs one job like any other sheet; alerts are one row per batch,
 so a hub with a broken scanner gives one alert per batch, not one per sheet.

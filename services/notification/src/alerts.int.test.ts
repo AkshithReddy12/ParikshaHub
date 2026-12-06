@@ -197,6 +197,19 @@ describe('operator alerts for quarantined sheets (needs the Postgres container)'
     }
   });
 
+  it('stays open when one sheet is cleared while another of the batch is being quarantined', async () => {
+    for (let i = 0; i < 8; i++) {
+      const b = batch();
+      const [y, x] = [randomUUID(), randomUUID()];
+      await quarantine(y, 1, b, key(90 + 2 * i));
+      await Promise.all([
+        quarantine(x, 1, b, key(91 + 2 * i)),
+        clear(y, 2, batch(), key(90 + 2 * i)),
+      ]);
+      expect(await alertFor(b)).toMatchObject({ status: 'OPEN', openSheets: 1 });
+    }
+  });
+
   it('records who acknowledged it, and opens it again for a sheet that arrives later', async () => {
     const b = batch();
     const s1 = randomUUID();

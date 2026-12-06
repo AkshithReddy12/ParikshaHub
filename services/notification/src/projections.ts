@@ -243,8 +243,12 @@ async function cleared(
   }
 }
 
-/** RESOLVED once no sheet on the alert is waiting for a rescan. */
+/**
+ * RESOLVED once no sheet on the alert is waiting for a rescan. The alert row is locked before the count: a quarantine
+ * filing another sheet on it holds that lock until it commits, so the count then sees its sheet.
+ */
 async function settle(tx: Tx, alertId: string, now: Date): Promise<void> {
+  await tx.select({ id: opsAlert.id }).from(opsAlert).where(eq(opsAlert.id, alertId)).for('update');
   const [open] = await tx
     .select({ sheetId: opsAlertSheet.sheetId })
     .from(opsAlertSheet)
