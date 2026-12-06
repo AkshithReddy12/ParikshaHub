@@ -7,6 +7,9 @@ export const DISTRICTS = Array.from({ length: 30 }, (_v, i) => {
   return { code: `D${n}`, name: `District ${i + 1}` };
 });
 
+/** The demo exam (services/catalog EXAM_ID). The catalog API has no list of exams yet. */
+export const EXAM_ID = 'EXAM-2026';
+
 /** Post codes as the demo application uses them (the catalog has no posts yet). */
 export const POSTS = ['P01', 'P02', 'P03', 'P04', 'P05'].map((code) => ({
   code,

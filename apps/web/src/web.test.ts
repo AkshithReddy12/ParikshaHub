@@ -88,3 +88,56 @@ describe('candidate helpers', () => {
     );
   });
 });
+
+describe('exam setup checks (as the catalog checks them)', () => {
+  it('holds seats per shift to 200..1,200 and scribes to the ground floor', async () => {
+    const { capacityProblem } = await import('./setup');
+    const seats = (generalSeats: number, groundFloorSeats: number, scribeSlots: number) =>
+      capacityProblem({ generalSeats, groundFloorSeats, scribeSlots });
+    expect(seats(400, 100, 10)).toBeNull();
+    expect(seats(100, 100, 0)).toBeNull();
+    expect(seats(1_100, 100, 100)).toBeNull();
+    expect(seats(100, 99, 0)).toMatch(/200 to 1200 \(now 199\)/);
+    expect(seats(1_101, 100, 0)).toMatch(/now 1201/);
+    expect(seats(400, 10, 11)).toMatch(/Scribe slots/);
+    expect(seats(400.5, 100, 0)).toMatch(/whole numbers/);
+    expect(seats(Number.NaN, 100, 0)).toMatch(/whole numbers/);
+  });
+
+  it('reads nearby districts and refuses unknown, itself and repeats', async () => {
+    const { nearbyProblem, parseCodes } = await import('./setup');
+    expect(parseCodes(' d02, D03  d04,,')).toEqual(['D02', 'D03', 'D04']);
+    const known = ['D01', 'D02', 'D03'];
+    expect(nearbyProblem('D01', ['D02', 'D03'], known)).toBeNull();
+    expect(nearbyProblem('D01', [], known)).toBeNull();
+    expect(nearbyProblem('D01', ['D09'], known)).toMatch(/Unknown district D09/);
+    expect(nearbyProblem('D01', ['D01'], known)).toMatch(/near itself/);
+    expect(nearbyProblem('D01', ['D02', 'D02'], known)).toMatch(/twice/);
+  });
+
+  it('checks codes and the order of a shift’s times', async () => {
+    const { isCode, shiftTimesProblem } = await import('./setup');
+    expect(isCode('C0101')).toBe(true);
+    expect(isCode('c0101')).toBe(false);
+    expect(isCode('')).toBe(false);
+    const t = (reportingAt: string, gateClosesAt: string, startsAt: string) =>
+      shiftTimesProblem({ reportingAt, gateClosesAt, startsAt });
+    expect(t('2027-03-14T03:00:00Z', '2027-03-14T03:45:00Z', '2027-03-14T04:00:00Z')).toBeNull();
+    expect(t('2027-03-14T03:00:00Z', '2027-03-14T04:00:00Z', '2027-03-14T04:00:00Z')).toBeNull();
+    expect(t('2027-03-14T03:45:00Z', '2027-03-14T03:45:00Z', '2027-03-14T04:00:00Z')).toMatch(
+      /Reporting/,
+    );
+    expect(t('2027-03-14T03:00:00Z', '2027-03-14T04:30:00Z', '2027-03-14T04:00:00Z')).toMatch(
+      /gate/,
+    );
+    expect(t('', '2027-03-14T04:30:00Z', '2027-03-14T04:00:00Z')).toMatch(/all three/);
+  });
+
+  it('round-trips a time through the datetime-local input', async () => {
+    const { fromLocalInput, toLocalInput } = await import('./setup');
+    const iso = '2027-03-14T04:00:00.000Z';
+    expect(fromLocalInput(toLocalInput(iso))).toBe(iso);
+    expect(fromLocalInput('')).toBeNull();
+    expect(fromLocalInput('not a time')).toBeNull();
+  });
+});

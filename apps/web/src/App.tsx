@@ -4,6 +4,8 @@ import { useAuth } from './auth';
 import type { Role } from './roles';
 import { Layout } from './Layout';
 import { AdmitCard } from './pages/AdmitCard';
+import { CancelCentre } from './pages/CancelCentre';
+import { ExamSetup } from './pages/ExamSetup';
 import { Application } from './pages/Application';
 import { Fees } from './pages/Fees';
 import { Home } from './pages/Home';
@@ -38,6 +40,10 @@ const candidate = (page: ReactNode) => (
   <RequireSession roles={['CANDIDATE']}>{page}</RequireSession>
 );
 
+const boardAdmin = (page: ReactNode) => (
+  <RequireSession roles={['BOARD_ADMIN']}>{page}</RequireSession>
+);
+
 export function App() {
   return (
     <Routes>
@@ -58,6 +64,8 @@ export function App() {
         <Route path="/me/fees" element={candidate(<Fees />)} />
         <Route path="/me/admit-card" element={candidate(<AdmitCard />)} />
         <Route path="/me/marks" element={candidate(<Marks />)} />
+        <Route path="/admin/catalog" element={boardAdmin(<ExamSetup />)} />
+        <Route path="/admin/centres" element={boardAdmin(<CancelCentre />)} />
         <Route path="*" element={<NotFound />} />
       </Route>
     </Routes>

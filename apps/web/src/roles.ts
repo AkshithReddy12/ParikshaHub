@@ -48,8 +48,8 @@ export const MENU: Record<Role, readonly MenuItem[]> = {
     { label: 'Marks', to: '/me/marks', ready: true },
   ],
   BOARD_ADMIN: [
-    { label: 'Exam setup', to: '/admin/catalog', ready: false },
-    { label: 'Cancel a centre', to: '/admin/centres', ready: false },
+    { label: 'Exam setup', to: '/admin/catalog', ready: true },
+    { label: 'Cancel a centre', to: '/admin/centres', ready: true },
     { label: 'Allocation runs', to: '/admin/allocation', ready: false },
     { label: 'Admit cards', to: '/admin/admit-cards', ready: false },
     { label: 'Alerts', to: '/admin/alerts', ready: false },
