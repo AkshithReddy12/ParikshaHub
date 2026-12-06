@@ -187,13 +187,33 @@ CREATE TABLE application (
   CHECK (NOT needs_scribe OR needs_ground_floor)             -- scribe seats are ground-floor seats (D-03)
 );
 
+-- Every photo the application has had (Section 5.2). PUT /me/application/photo adds the next version under a row lock
+-- on the application; the row is the audit: the key it replaced and who replaced it (FR-APP-009).
 CREATE TABLE photo_version (
   application_id uuid NOT NULL REFERENCES application(id),
   version        int  NOT NULL,
   object_key     text NOT NULL,
   sha256         bytea NOT NULL,
   uploaded_at    timestamptz NOT NULL,
+  previous_key   text,                                        -- the photo replaced (null for v1)
+  changed_by     text,                                        -- the user id from the session (null for v1)
   PRIMARY KEY (application_id, version)
+);
+
+-- Projections for the photo cutoff (D-08): photo_cutoff_hours before the start of the candidate's shift.
+-- Migration 0001_photo_cutoff.sql. No seat (or no shift time yet) = no cutoff to enforce.
+CREATE TABLE candidate_seat (                                 -- from AllocationChanged, newer allocation_version wins
+  candidate_id       uuid PRIMARY KEY,
+  exam_id            text NOT NULL,
+  allocation_version int  NOT NULL,
+  active             boolean NOT NULL,
+  centre_shift_id    text
+);
+CREATE TABLE shift_start (                                    -- from CentreShiftConfigured, newer version wins
+  centre_shift_id    text PRIMARY KEY,
+  exam_id            text NOT NULL,
+  starts_at          timestamptz NOT NULL,
+  version            bigint NOT NULL
 );
 
 CREATE TABLE document_type (                                  -- per exam, FR-DOC-001
@@ -589,8 +609,16 @@ claims are kept and released ground-floor seats a resolution run took back are r
 
 ## 6. admitcard
 
-Migrations: `services/admitcard/drizzle/0000_admitcard.sql`, `0001_stale_cards.sql`. Three projections (one row per candidate, seat and
-centre-shift, each overwritten only by a newer version), the release marker, the cards and the jobs.
+Migrations: `services/admitcard/drizzle/0000_admitcard.sql`, `0001_stale_cards.sql`, `0002_card_reissue.sql`. Three
+projections (one row per candidate, seat and centre-shift, each overwritten only by a newer version), the release
+marker, the cards and the jobs.
+
+Reissue (Scenario 5, `reissueCard` in `cards.ts`): in the same transaction as a projection change to a candidate's
+photo, seat or printed data, and under the exam's card lock (the advisory lock `releaseCards` takes), the current card
+is compared with the projections. If its photo version, allocation version, centre-shift or application version
+differs, it becomes `SUPERSEDED` (`WITHDRAWN` when the seat is gone), its open job `CANCELLED`, and version + 1 is
+inserted `QUEUED` with a `PRIORITY` job on `cards.priority`. A duplicate or older event finds the card matching and does
+nothing.
 
 ```sql
 -- Projections (events.md §6): printable data from ApplicationSubmitted, the seat from AllocationChanged, the venue
@@ -668,7 +696,7 @@ CREATE TABLE card_job (
   card_version       int  NOT NULL,
   priority           job_priority NOT NULL,
   enqueue_seq        bigserial,                               -- queue position = count ahead in same priority (Scenario 6)
-  status             text NOT NULL CHECK (status IN ('QUEUED','DONE','FAILED')),
+  status             text NOT NULL CHECK (status IN ('QUEUED','DONE','FAILED','CANCELLED')),  -- CANCELLED: card superseded
   sends              int  NOT NULL DEFAULT 1,                 -- GenerateCard messages sent; the gap checker adds one per resend
   done_at            timestamptz,
   PRIMARY KEY (candidate_id, card_version)                    -- one job per (candidate, version): FR-CARD-002
@@ -1119,9 +1147,29 @@ asking any other service.
 | `res:{exam}:r{n}:{rollNo}` | `{dobHash, normalised, raw, rank, post?, changes?}` | snapshot loaded on `ResultRevisionPrepared` |
 | `sel:{tokenHash}` | `{valid, revision, post, maskedName}` | `ResultRevisionPublished` |
 
+Built so far: the QR check (Scenario 5). `qr:{tokenHash}` is a cache-aside entry (10 s TTL) of the `rm_qr` row, dropped
+by the projection when the token changes; a Redis outage only means every check reads Postgres. Migration
+`services/public-read/drizzle/0000_public_read.sql`:
+
+```sql
+CREATE TYPE qr_status AS ENUM ('VALID','SUPERSEDED','WITHDRAWN');
+CREATE TABLE rm_qr (                                          -- FR-CARD-010 fields only: no photo, DOB or ID details
+  token_hash   bytea PRIMARY KEY,                             -- sha256 of the token; the token is never stored
+  candidate_id uuid NOT NULL,
+  card_version int  NOT NULL,
+  status       qr_status NOT NULL,                            -- invalid is final: never VALID again
+  masked_name  text,                                          -- null until AdmitCardReady (an invalidation may come first)
+  centre       text,
+  shift        text,
+  updated_at   timestamptz NOT NULL
+);
+CREATE INDEX rm_qr_candidate ON rm_qr (candidate_id, card_version);  -- a newer Ready retires older tokens
+```
+
+Planned for later scenarios:
+
 ```sql
 CREATE TABLE rm_card   (candidate_id uuid PRIMARY KEY, body jsonb NOT NULL, version int NOT NULL);
-CREATE TABLE rm_qr     (token_hash bytea PRIMARY KEY, body jsonb NOT NULL, card_version int NOT NULL);
 CREATE TABLE rm_result (exam_id text, revision int, roll_no text, body jsonb NOT NULL,
                         PRIMARY KEY (exam_id, revision, roll_no));
 CREATE TABLE rm_revision (exam_id text, revision int, publish_at timestamptz NOT NULL,
@@ -1173,6 +1221,7 @@ Credentials per service and these grants are declared in `infra/seaweedfs/s3.jso
 
 | Service | Copies | From events |
 |---|---|---|
+| application | seat and shift start (photo cutoff) | `AllocationChanged`, `CentreShiftConfigured` |
 | payment | application id, candidate, waiver claim | `ApplicationSubmitted` |
 | allocation | submitted_at, district prefs, accessibility, fee settled; capacities; proximity policy | `ApplicationSubmitted` (`ApplicationCorrected` later), `FeePaid/FeeWaived` (exam fee), `CentreShiftConfigured`, `ProximityPolicyPublished`, `CentreCancelled` (Scenario 3) |
 | admitcard | printable fields, photo key/version; allocation; venue | `ApplicationSubmitted/Corrected`, `CandidatePhotoChanged`, `AllocationChanged`, `CentreShiftConfigured` |
@@ -1180,4 +1229,4 @@ Credentials per service and these grants are declared in `infra/seaweedfs/s3.jso
 | evaluation | sheets + responses; attendance; candidate per roll | `SheetAccepted`, `SheetFlagged`, `AttendanceRecorded`, `AllocationChanged` |
 | results | dob, application id, name, post prefs; posts; normalised marks | `ApplicationSubmitted/Corrected`, `PostConfigured`, `NormalisationComputed` (marks read from `marksObjectKey`) |
 | notification | mobile, WhatsApp flag; department endpoints | `ApplicationSubmitted/Corrected`, `DepartmentConfigured` |
-| public-read | see §11 | card, result, selection events |
+| public-read | see §11: QR token status, masked name, centre, shift (built); card status, results, selections (later) | `AdmitCardReady`, `AdmitCardInvalidated`; later `CardJobQueued`, result and selection events |

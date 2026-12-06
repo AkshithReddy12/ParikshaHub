@@ -248,6 +248,9 @@ importers:
       '@ph/platform':
         specifier: workspace:*
         version: link:../../packages/platform
+      '@ph/public-read':
+        specifier: workspace:*
+        version: link:../../services/public-read
       '@ph/scanning':
         specifier: workspace:*
         version: link:../../services/scanning
@@ -581,6 +584,40 @@ importers:
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
+      drizzle-kit:
+        specifier: ^0.31.11
+        version: 0.31.11
+
+  services/public-read:
+    dependencies:
+      '@ph/platform':
+        specifier: workspace:*
+        version: link:../../packages/platform
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
+      ioredis:
+        specifier: ^6.1.1
+        version: 6.1.1
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11

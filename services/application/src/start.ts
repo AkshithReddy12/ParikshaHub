@@ -28,7 +28,8 @@ import {
 } from '@ph/platform/events';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
-import { applyFeeStatus, buildApplication } from './app.js';
+import { buildApplication } from './app.js';
+import { PROJECTED_EVENTS, project } from './projections.js';
 import { seedDemoExam } from './seed.js';
 import { tables } from './schema.js';
 import { S3Store } from './storage.js';
@@ -95,7 +96,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
   });
   const queue = { name: config.APPLICATION_QUEUE, retryDelaysMs: RETRY_DELAYS_MS };
   await declareQueue(consumerBroker.channel, queue, [
-    { exchange: EXCHANGES.events, routingKeys: ['payment.FeePaid.v1', 'payment.FeeWaived.v1'] },
+    { exchange: EXCHANGES.events, routingKeys: PROJECTED_EVENTS },
   ]);
   const relay = new OutboxRelay({
     database,
@@ -105,8 +106,6 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     logger,
   });
   relay.start();
-  const paid = applyFeeStatus('PAID');
-  const waived = applyFeeStatus('WAIVED');
   const consumer = await consume({
     channel: consumerBroker.channel,
     queue,
@@ -114,8 +113,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     clock,
     logger,
     prefetch: 50,
-    handler: (envelope, context) =>
-      (envelope.type === 'FeeWaived' ? waived : paid)(envelope, context),
+    handler: project,
   });
 
   const health = new HealthRegistry(logger)

@@ -95,9 +95,32 @@ export const photoVersion = pgTable(
     objectKey: text('object_key').notNull(),
     sha256: bytea('sha256').notNull(),
     uploadedAt: tz('uploaded_at').notNull(),
+    /** The audit of a change (FR-APP-009, Section 5.2): the photo it replaced and who replaced it. Null for v1. */
+    previousKey: text('previous_key'),
+    changedBy: text('changed_by'),
   },
   (t) => [primaryKey({ columns: [t.applicationId, t.version] })],
 );
+
+/**
+ * The candidate's seat, projected from allocation's AllocationChanged (newer allocation versions only): its shift sets
+ * the photo cutoff (D-08).
+ */
+export const candidateSeat = pgTable('candidate_seat', {
+  candidateId: uuid('candidate_id').primaryKey(),
+  examId: text('exam_id').notNull(),
+  allocationVersion: integer('allocation_version').notNull(),
+  active: boolean('active').notNull(),
+  centreShiftId: text('centre_shift_id'),
+});
+
+/** When each centre-shift starts, projected from catalog's CentreShiftConfigured (newer versions only). */
+export const shiftStart = pgTable('shift_start', {
+  centreShiftId: text('centre_shift_id').primaryKey(),
+  examId: text('exam_id').notNull(),
+  startsAt: tz('starts_at').notNull(),
+  version: bigint('version', { mode: 'number' }).notNull(),
+});
 
 export const requiredWhen = pgEnum('required_when', [
   'ALWAYS',
@@ -197,6 +220,8 @@ export const tables = {
   candidateApplication,
   application,
   photoVersion,
+  candidateSeat,
+  shiftStart,
   documentType,
   upload,
   applicationDocument,

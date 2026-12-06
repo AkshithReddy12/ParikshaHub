@@ -16,6 +16,7 @@ const registry: Record<string, ComponentStarter> = {
   'ingest-worker': async (env) => (await import('@ph/scanning')).startWorker(env),
   evaluation: async (env) => (await import('@ph/evaluation')).start(env),
   'scoring-worker': async (env) => (await import('@ph/evaluation')).startWorker(env),
+  'public-read': async (env) => (await import('@ph/public-read')).start(env),
   'sim-payment-gateway': async (env) => (await import('@ph/sim-payment-gateway')).start(env),
 };
 

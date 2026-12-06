@@ -68,6 +68,14 @@ a 5-minute download link from `POST /api/v1/me/admit-card/download`. `docker com
 `docker compose up -d card-worker`: every card still ends `READY` exactly once. docs/operations.md §3 has the 30-card
 sample and what it means for 9 lakh. `tests/e2e/scenario4-cards.e2e.test.ts` runs this through the stack.
 
+**Photo change after the card (Scenario 5).** A candidate with a submitted application may change their photo until 48
+hours before their shift, after every deadline: `POST /api/v1/me/uploads` with `purpose: PHOTO`, upload, then
+`PUT /api/v1/me/application/photo {"uploadId": …}` with an `Idempotency-Key`. Their card is superseded at once and only
+theirs is drawn again, on `cards.priority`, ahead of the bulk run. Anyone can check a card's QR without logging in:
+`GET /api/v1/public/qr/{token}` (the token is in the candidate's `GET /me/admit-card` and in the QR code) answers valid
+or not, the card version, a masked name, centre and shift, nothing else. The old card shows invalid within 60 seconds.
+docs/operations.md §3 has the sample measurements. `tests/e2e/scenario5-photo.e2e.test.ts` runs this through the stack.
+
 **Answer-sheet upload (Scenario 7).** As `demo.hub`, `POST /api/v1/hub/sessions` opens a batch with its manifest,
 `PUT /api/v1/hub/sessions/{id}/sheets/{sheetKey}` sends each sheet image, `GET /api/v1/hub/sessions/{id}` lists what is
 still missing after a broken upload, and `POST /api/v1/hub/sessions/{id}/commit` closes the batch. `ingest-worker`

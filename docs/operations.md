@@ -62,6 +62,8 @@ brief's "scale, stop, kill or restart any single component" demonstrations use.
 | `PORT`, `PORT_<COMPONENT>` | per container | `PORT_<COMPONENT>` gives each component of a bundle its own port |
 | `SESSION_TTL_MINUTES` | `60` | `60` |
 | `RATE_LIMIT_PER_MINUTE` / `LOGIN_RATE_LIMIT_PER_MINUTE` | `600` / `10` per client address | same |
+| `PUBLIC_CHECK_RATE_LIMIT_PER_MINUTE` (gateway) | `30` QR checks per client address, on top of the API-wide limit | same |
+| `QR_CACHE_TTL_SECONDS` (public-read) | `10`: how long a QR answer is cached in Redis (the projection also drops it on every change) | same |
 | `TRUST_PROXY` | `false` | `true`: one trusted hop (Caddy), so the client address is the `X-Forwarded-For` entry Caddy appended, never one the client sent. Also refuses the local default `INTERNAL_IDENTITY_SECRET` and `DEMO_PASSWORD`. Only Caddy publishes a port; the gateway is not reachable from outside |
 | `SEED_DEMO_USERS` / `DEMO_PASSWORD` | `true` / `parikshahub-demo` | `true` / generated, shared with reviewers; refused with `NODE_ENV=production`. Changing `DEMO_PASSWORD` and restarting the gateway rotates every demo login |
 | `<SERVICE>_URL`, `SIMULATOR_URL_<NAME>` | `http://<service>:<port>` | same |
@@ -195,9 +197,17 @@ whose photo is still missing on the last delivery, or cannot be decoded at all, 
 photo (Scenario 5). A job dead-lettered for any other error leaves the card `GENERATING`, and the gap checker resends
 it after `CARD_STALE_AFTER_MS`.
 
-A card printed for a seat that has since changed or been withdrawn, or from an older application (a correction) or
-photo, is never handed out: `GET /me/admit-card` shows it as `SUPERSEDED` (or `WITHDRAWN`) and the download answers
-409. Issuing the replacement card is the reissue flow (Scenario 5).
+**A photo change, reallocation or correction after the card (Scenario 5).** Nothing to do by hand. The candidate
+changes their photo with `PUT /api/v1/me/application/photo` until `photo_cutoff_hours` (48) before their shift; after
+that it answers 423 `PHOTO_CUTOFF_PASSED`. In the same transaction as admitcard's projection of the change, the current
+card becomes `SUPERSEDED` (`WITHDRAWN` if the seat is gone), its open job `CANCELLED`, `AdmitCardInvalidated` is
+written, and the next version is queued `PRIORITY` on `cards.priority`. card-worker consumes that queue on its own
+channel, so a reissue does not wait behind the bulk backlog. public-read marks the old token invalid and drops its cache
+entry; the public check (`GET /api/v1/public/qr/{token}`) then answers `valid: false`. A seat at a venue admitcard does
+not know yet is superseded at once and carded by the gap checker when the venue arrives. A lost reissue job is resent
+on `cards.priority`. To see what happened to a candidate: `admit_card` rows by version (`invalid_reason`: `photo
+changed`, `seat changed`, `printed details changed`, `the seat was withdrawn`), `card_job.priority`, and the
+`application.photo` audit log line (before and after keys, user id) with the `photo_version` row.
 
 **Sizing from a 30-card sample (not a 9 lakh run).** The integration test `services/admitcard/src/admitcard.int.test.ts`
 generates 30 cards against real Postgres, RabbitMQ and SeaweedFS with one worker (prefetch 4), kills that worker at
@@ -230,7 +240,25 @@ What that means for 9 lakh cards (an estimate from the sample, not measured):
   overlap. A full release leaves up to 9 lakh small messages (a few hundred bytes each) waiting in `cards.bulk`; quorum
   queues keep them on disk. Not tried at that depth.
 
-Priority reissues (Scenario 5) and the queue position (Scenario 6) come later; `queuePosition` is `null` until then.
+**Reissue wait from a 30-card sample (not a 9 lakh run).** `services/admitcard/src/reissue.int.test.ts` releases 30
+cards with the bulk consumer slowed to 150 ms a card (standing in for a long backlog), changes two candidates' photos
+once 5 cards are ready (one already drawn, one still waiting in `cards.bulk`), and measures until both new cards are
+`READY`:
+
+| Measured (laptop, Docker Desktop) | Value |
+|---|---|
+| Photo change to both reissued cards `READY` (projection, relay, priority worker), 4 runs | 0.8 to 1.7 s |
+| Bulk cards still waiting when the reissues were ready | 17 to 19 of 30 |
+| Through the whole stack (e2e): photo change to the old QR answering invalid | 2.1 s (the first check, polled every 2 s to stay under the QR rate limit) |
+| Through the whole stack (e2e): photo change to the new card `READY` | 2.1 s |
+
+At 9 lakh the bulk backlog is hours long (above), but a reissue is still one card's work plus the outbox relay's
+latency: the priority consumer takes it as soon as it arrives, whatever `cards.bulk` holds. The estimate is one to a
+few seconds per reissue while a release runs (each worker draws one reissue at a time beside its bulk prefetch), not
+measured at that size. The QR invalidation does not depend on the card worker at all: it is the event's trip to
+public-read.
+
+The queue position (Scenario 6) comes later; `queuePosition` is `null` until then.
 
 ## 4. Answer-sheet upload (Scenario 7)
 

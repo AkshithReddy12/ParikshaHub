@@ -14,6 +14,7 @@ import type { Express, Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { AdmitCardDatabase } from './cards.js';
+import { qrToken } from './render.js';
 import { admitCard, cardCandidate, cardJob, cardRelease, cardSeat, cardVenue } from './schema.js';
 import type { CardStore } from './storage.js';
 
@@ -22,6 +23,8 @@ export interface AdmitCardDeps {
   readonly clock: Clock;
   readonly logger: Logger;
   readonly identitySecret: string;
+  /** Recomputes the QR token of the candidate's own card (the one printed on it), for the public check. */
+  readonly qrSecret?: string;
   readonly store: CardStore;
   readonly health?: HealthRegistry;
   /** Called after a release commits: the reconciler queues the cards now rather than at its next tick. */
@@ -159,13 +162,18 @@ export function buildAdmitCard(deps: AdmitCardDeps): Express {
           .select({ priority: cardJob.priority })
           .from(cardJob)
           .where(and(eq(cardJob.candidateId, candidateId), eq(cardJob.cardVersion, card.version)));
+        const status = await shownStatus(card);
         res.json({
-          status: await shownStatus(card),
+          status,
           version: card.version,
           // The queue position read model comes with Scenario 6.
           queuePosition: null,
           ...(job ? { priority: job.priority } : {}),
           ...(venue ? { centre: venue.venue.name, shift: venue.shiftId } : {}),
+          // The token in the card's own QR code (only the card's owner sees it here), for GET /public/qr/{token}.
+          ...(status === 'READY' && deps.qrSecret
+            ? { qrToken: qrToken(deps.qrSecret, candidateId, card.version) }
+            : {}),
           updatedAt: (card.generatedAt ?? card.startedAt ?? card.queuedAt).toISOString(),
         });
       });

@@ -70,7 +70,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 |---|---|---|---|---|---|---|---|
 | `{service}.events` | outbox relays | each service's event handler | events (§6) | 50 | 5 s, 30 s, 5 min | `{service}.events.dlq` | Inbox dedup |
 | `allocation.runs` | allocation | allocation-worker | `RunAllocation`, `PublishAllocations` | 1 | 30 s ×3 | `allocation.runs.dlq` | One run per exam at a time (Postgres session advisory lock held for the job). Resumable: chunks commit with the run's progress |
-| `cards.priority` | admitcard | card-worker (dedicated consumer and channel) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.priority.dlq` | Reissues: photo change, reallocation (Scenario 5) |
+| `cards.priority` | admitcard (projections, and the gap checker's resends) | card-worker (dedicated consumer and channel) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.priority.dlq` | Reissues: photo change, reallocation, corrected details (Scenario 5). Its own consumer means a reissue never waits behind the bulk backlog (FR-CARD-008); a lost reissue job is resent here, not on `cards.bulk` |
 | `cards.bulk` | admitcard (release and gap checker) | card-worker | `GenerateCard` | 4 (`CARD_BULK_PREFETCH`) | 5 s, 30 s, 5 min | `cards.bulk.dlq` | Bulk release. A worker killed mid-card loses nothing: the unacked message is redelivered and overwrites the same key |
 | `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 (`INGEST_PREFETCH`) | 5 s, 30 s, 5 min | `scan.ingest.dlq` | One job per logical sheet, sent when the sheet is first received. Corrupt image → quarantine, not retry |
 | `scoring.chunks` | evaluation | scoring-worker | `ScoreChunk`, `Normalise` | 1 | 10 s, 1 min, 5 min | `scoring.chunks.dlq` | 1,000 sheets per chunk (`SCORING_CHUNK_SIZE`); `Normalise` once a saga's runs are complete |
@@ -134,7 +134,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 |---|---|---|---|
 | `ApplicationSubmitted` | 1.0 | `applicationId, candidateId, examId, rollNo, submittedAt, fullName, dob, gender, guardianName, mobileEnc, whatsappCapable, photoIdType, photoIdLast4, category, feeWaiverClaimed, districtPrefs[3], postPrefs[≤5], needsGroundFloor, needsScribe, photoKey, photoVersion, signatureKey` | payment, allocation, admitcard, results, notification |
 | `ApplicationCorrected` | 1.0 | same full state as above + `changedFields[]` | allocation, admitcard, results, notification |
-| `CandidatePhotoChanged` | 1.0 | `applicationId, candidateId, photoKey, photoVersion` | admitcard |
+| `CandidatePhotoChanged` | 1.0 | `applicationId, candidateId, examId, photoKey, photoVersion`. Aggregate `CandidatePhoto`/`applicationId`, version = `photoVersion` (2, 3, … per change), so it never collides with the application's own versions | admitcard |
 | `DocumentReviewed` | 1.0 | `applicationId, docType, version, status, reason?` | payment (caste rejected → fee due) |
 
 `mobileEnc` is ciphertext under a key shared only with notification; no other consumer can read it.
@@ -143,7 +143,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|
-| `CentreShiftConfigured` | 1.0 | `centreShiftId, examId, centreCode, districtCode, shiftId, generalSeats, groundFloorSeats, scribeSlots, status, venue{name,address,startsAt,reportingAt,gateClosesAt}, version` (full state; emitted on every capacity, venue or shift-time change) | allocation, admitcard |
+| `CentreShiftConfigured` | 1.0 | `centreShiftId, examId, centreCode, districtCode, shiftId, generalSeats, groundFloorSeats, scribeSlots, status, venue{name,address,startsAt,reportingAt,gateClosesAt}, version` (full state; emitted on every capacity, venue or shift-time change) | allocation, admitcard, application (shift start for the photo cutoff) |
 | `CentreCancelled` | 1.0 | `centreShiftIds[], reason, effectiveAt` | allocation |
 | `ProximityPolicyPublished` | 1.0 | `version, policy{district: nearby[]}` | allocation |
 | `PostConfigured` | 1.0 | `postId, departmentId, title, vacancies` | results |
@@ -168,7 +168,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | Event | v | Payload | Consumers |
 |---|---|---|---|
 | `AllocationRunCompleted` | 1.0 | `runId, examId, runNo, type, snapshotHash, algorithmVersion, resultHash, allocatedCount, exceptionCount` | (history, admin) |
-| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, scanning, evaluation, notification |
+| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, application (photo cutoff), scanning, evaluation, notification |
 | `AllocationExceptionRaised` | 1.0 | `candidateId, examId, runId, reason` (`NO_ACCESSIBLE_SEAT` / `NO_SEAT_IN_RANGE`), written with the run's chunk | (admin) |
 
 ### admitcard
@@ -178,7 +178,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | `CardJobQueued` | 1.0 | `candidateId, cardVersion, priority, enqueueSeq` | public-read |
 | `AdmitCardReady` | 1.0 | `candidateId, cardVersion, objectKey, qrTokenHash, maskedName, centreShiftId, centreName, shiftId` | public-read, notification |
 | `AdmitCardReady` | **2.0** | `candidateId, cardVersion, objectKey, qrTokenHash, holder{maskedName}, venue{centreShiftId, centreName, shiftId, reportingAt}` (breaking: fields moved into objects) | public-read (v2 consumer), Scenario 17 |
-| `AdmitCardInvalidated` | 1.0 | `candidateId, cardVersion, qrTokenHash, reason (SUPERSEDED/WITHDRAWN), supersededBy?` | public-read, notification |
+| `AdmitCardInvalidated` | 1.0 | `candidateId, cardVersion, qrTokenHash, reason (SUPERSEDED/WITHDRAWN), supersededBy?`. Aggregate `AdmitCard`/`candidateId`, version = the invalidated card's version. Written in the same transaction as the projection change that superseded the card; `supersededBy` is absent when withdrawn, or when the new seat's venue is not known yet | public-read, notification |
 
 Projection rule for every version: public-read stores only the FR-CARD-010 fields (validity, card version, masked
 name, centre, shift) from `AdmitCardReady`; v1 is upcast to v2 before handling. No version of the event carries a

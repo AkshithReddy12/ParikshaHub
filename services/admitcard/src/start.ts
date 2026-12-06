@@ -167,7 +167,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     clock: f.clock,
     logger: f.logger,
     prefetch: 50,
-    handler: project,
+    handler: project({ clock: f.clock, outbox: f.outbox, qrSecret: config.CARD_QR_SECRET }),
   });
 
   // The gap checker: one pass at a time, every interval and right after a release.
@@ -201,6 +201,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
     clock: f.clock,
     logger: f.logger,
     identitySecret: config.INTERNAL_IDENTITY_SECRET,
+    qrSecret: config.CARD_QR_SECRET,
     store: f.store,
     health: f.health,
     onReleased: reconcile,

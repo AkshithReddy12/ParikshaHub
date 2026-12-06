@@ -58,6 +58,7 @@ describe('gateway (needs the Postgres container)', () => {
       ADMITCARD_URL: upstreamUrl,
       SCANNING_URL: upstreamUrl,
       EVALUATION_URL: upstreamUrl,
+      PUBLIC_READ_URL: upstreamUrl,
       SIMULATOR_URL_PAYMENT: 'http://payment-sim.test',
       ...env,
     });
@@ -480,6 +481,29 @@ describe('gateway (needs the Postgres container)', () => {
     expect(forwarded.headers.authorization).toBeUndefined();
     expect(forwarded.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-/);
     expect(res.headers['x-trace-id']).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+  });
+
+  it('lets anyone check a QR without a login, at most a few times a minute per client (NFR-SEC-006)', async () => {
+    const app = gateway({ PUBLIC_CHECK_RATE_LIMIT_PER_MINUTE: '3' });
+    const candidate = { authorization: `Bearer ${await tokenFor(app, 'CANDIDATE')}` };
+    seen.length = 0;
+    const codes = [];
+    for (let i = 0; i < 4; i++) {
+      codes.push((await inject(app, { url: `/api/v1/public/qr/token${i}` })).statusCode);
+    }
+    expect(codes).toEqual([200, 200, 200, 429]);
+    // A logged-in caller is limited the same way; other routes are not affected by this limit.
+    expect((await inject(app, { url: '/api/v1/public/qr/x', headers: candidate })).statusCode).toBe(
+      429,
+    );
+    expect(
+      (await inject(app, { url: '/api/v1/me/application', headers: candidate })).statusCode,
+    ).toBe(200);
+    expect(seen.slice(0, 3).map((s) => (s as { url: string }).url)).toEqual([
+      '/public/qr/token0',
+      '/public/qr/token1',
+      '/public/qr/token2',
+    ]);
   });
 
   it('answers 401 without forwarding when not logged in, and 503 when the service is down', async () => {
