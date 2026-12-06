@@ -67,7 +67,7 @@ describe('notification: one notice per allocation version (needs the Postgres co
     database = createDatabase({ url: testDb.url, tables });
     await runPlatformMigrations(database);
     await runMigrations(database, fileURLToPath(new URL('../drizzle', import.meta.url)));
-    app = buildNotification({ db: database.db, logger, identitySecret: SECRET });
+    app = buildNotification({ db: database.db, logger, clock, identitySecret: SECRET });
   });
 
   afterAll(async () => {

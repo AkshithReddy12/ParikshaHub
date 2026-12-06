@@ -83,6 +83,7 @@ export async function start(env: NodeJS.ProcessEnv = process.env): Promise<Compo
   const app = buildNotification({
     db: database.db,
     logger,
+    clock,
     identitySecret: config.INTERNAL_IDENTITY_SECRET,
     health,
   });

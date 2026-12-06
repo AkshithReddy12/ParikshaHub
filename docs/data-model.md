@@ -1108,6 +1108,37 @@ CREATE TABLE notification (                                   -- built (Scenario
   created_at     timestamptz NOT NULL
 );
 CREATE INDEX notification_candidate ON notification (candidate_id, created_at);
+CREATE TABLE ops_alert (                                      -- built (Scenario 16): operator alerts, FR-SCAN-005
+  id              uuid PRIMARY KEY,
+  kind            text NOT NULL,                              -- SHEET_QUARANTINED
+  hub_id          text NOT NULL,
+  batch_id        text NOT NULL,
+  status          text NOT NULL,                              -- OPEN while a sheet waits for a rescan; RESOLVED
+  opened_at       timestamptz NOT NULL,
+  updated_at      timestamptz NOT NULL,
+  resolved_at     timestamptz,
+  acknowledged_by uuid,                                       -- cleared when a new sheet is added
+  acknowledged_at timestamptz
+);
+CREATE UNIQUE INDEX ops_alert_source ON ops_alert (kind, hub_id, batch_id);   -- one alert per hub and batch
+CREATE INDEX ops_alert_status ON ops_alert (status, opened_at);
+CREATE TABLE ops_alert_sheet (                                -- one quarantined scan on an alert
+  sheet_id       uuid NOT NULL,
+  scan_no        int NOT NULL,                                -- a rescan quarantined again is its own row
+  alert_id       uuid NOT NULL REFERENCES ops_alert(id),
+  sheet_key      text NOT NULL,
+  reason         text NOT NULL,                               -- CHECKSUM_MISMATCH | UNDECODABLE: …
+  object_key     text NOT NULL,
+  quarantined_at timestamptz NOT NULL,
+  resolved_at    timestamptz,                                 -- a later scan of the sheet was accepted
+  PRIMARY KEY (sheet_id, scan_no)                             -- a redelivered event adds nothing
+);
+CREATE INDEX ops_alert_sheet_alert ON ops_alert_sheet (alert_id);
+CREATE TABLE sheet_cleared (                                  -- the latest accepted rescan of each such sheet, so a
+  sheet_id   uuid PRIMARY KEY,                                -- quarantine arriving after it is filed resolved
+  scan_no    int NOT NULL,
+  cleared_at timestamptz NOT NULL
+);
 -- Not built yet (Scenario 13): contact, channel_delivery, delivery_receipt, department_*.
 CREATE TYPE delivery_status AS ENUM ('QUEUED','SENDING','ACCEPTED','DELIVERED','PRESUMED_UNDELIVERED','REJECTED','FAILED_RETRYABLE');
 CREATE TABLE channel_delivery (
@@ -1249,5 +1280,5 @@ Credentials per service and these grants are declared in `infra/seaweedfs/s3.jso
 | scanning | expected roll numbers per shift | `AllocationChanged` |
 | evaluation | sheets + responses; attendance; candidate per roll | `SheetAccepted`, `SheetFlagged`, `AttendanceRecorded`, `AllocationChanged` |
 | results | dob, application id, name, post prefs; posts; normalised marks | `ApplicationSubmitted/Corrected`, `PostConfigured`, `NormalisationComputed` (marks read from `marksObjectKey`) |
-| notification | seat changes and withdrawals (built); mobile, WhatsApp flag; department endpoints (later) | `AllocationChanged` (built); `ApplicationSubmitted/Corrected`, `DepartmentConfigured` (later) |
+| notification | seat changes and withdrawals (built); quarantined sheets per hub and batch, and their rescans (built); mobile, WhatsApp flag; department endpoints (later) | `AllocationChanged`, `SheetQuarantined`, `SheetQuarantineCleared` (built); `ApplicationSubmitted/Corrected`, `DepartmentConfigured` (later) |
 | public-read | see §11: QR token status, masked name, centre, shift (built); card status, results, selections (later) | `AdmitCardReady`, `AdmitCardInvalidated`; later `CardJobQueued`, result and selection events |

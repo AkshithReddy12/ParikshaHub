@@ -92,6 +92,13 @@ stores each sheet's 150 answers once. `simulators/hub` makes sample batches and 
 docs/operations.md §4 has the 40-sheet sample and what it means for 9 lakh.
 `tests/e2e/scenario7-scanning.e2e.test.ts` runs this through the stack.
 
+**Corrupt sheet image (Scenario 16).** A sheet whose image cannot be decoded or no longer matches its checksum is
+quarantined, and the rest of its batch is still read. As `demo.controller`, `GET /api/v1/admin/alerts?status=OPEN`
+shows one alert per hub and batch naming each quarantined sheet and why; `POST /api/v1/admin/alerts/{id}/ack`
+acknowledges it. When the hub sends a rescan (in any batch) and it is accepted, the sheet is resolved, and the alert is
+once all of its sheets are. docs/operations.md §4.1 has the runbook.
+`tests/e2e/scenario16-quarantine.e2e.test.ts` runs this through the stack.
+
 **Answer keys and scoring (Scenario 10).** As `demo.controller`, `POST /api/v1/admin/answer-keys` with the exam, a
 status (`PROVISIONAL`, `REVISED`, `FINAL`), a reason and all 150 questions of each shift publishes key versions for
 those shifts together. `scoring-worker` scores each shift's sheets in chunks (one mark per sheet and key version) and the

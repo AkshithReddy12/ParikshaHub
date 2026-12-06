@@ -161,4 +161,17 @@ export async function ingestSheet(deps: IngestDeps, sheetId: string, tx: Tx): Pr
       ...(reading.readable ? {} : { unreadableReason: reading.reason }),
     },
   });
+  // Only a quarantined scan is ever replaced, so a later scan accepted clears the quarantine: its alert resolves.
+  if (sheet.scanNo > 1) {
+    await deps.outbox.add(tx, {
+      type: 'SheetQuarantineCleared',
+      schemaVersion: '1.0',
+      aggregate: { type: 'AnswerSheet', id: sheetId, version: sheet.scanNo },
+      payload: {
+        hubId: sheet.hubId,
+        batchId: sheet.batchId,
+        sheetKey: `${sheet.examId}:${sheet.shiftId}:${sheet.rollNo}:${sheet.sheetSerial}`,
+      },
+    });
+  }
 }
