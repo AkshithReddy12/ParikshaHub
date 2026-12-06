@@ -9,6 +9,7 @@ import {
   fromLocalInput,
   isCode,
   nearbyProblem,
+  browserTimeZone,
   parseCodes,
   shiftTimesProblem,
   toLocalInput,
@@ -398,18 +399,22 @@ function ShiftForm({ shift, onDone }: { shift: Shift; onDone: () => void }) {
   const queries = useQueryClient();
   const action = useAction();
   const [paperId, setPaperId] = useState(shift.paperId);
-  const [times, setTimes] = useState({
+  const [shown] = useState(() => ({
     reportingAt: toLocalInput(shift.reportingAt),
     gateClosesAt: toLocalInput(shift.gateClosesAt),
     startsAt: toLocalInput(shift.startsAt),
-  });
+  }));
+  const [times, setTimes] = useState(shown);
+  // An input shows minutes only: a time left as shown is sent exactly as the catalog has it, not truncated.
+  const timeOf = (field: keyof typeof shown) =>
+    times[field] === shown[field] ? shift[field] : (fromLocalInput(times[field]) ?? '');
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const iso = {
-      reportingAt: fromLocalInput(times.reportingAt) ?? '',
-      gateClosesAt: fromLocalInput(times.gateClosesAt) ?? '',
-      startsAt: fromLocalInput(times.startsAt) ?? '',
+      reportingAt: timeOf('reportingAt'),
+      gateClosesAt: timeOf('gateClosesAt'),
+      startsAt: timeOf('startsAt'),
     };
     const problem = shiftTimesProblem(iso);
     if (problem) {
@@ -465,8 +470,8 @@ function ShiftForm({ shift, onDone }: { shift: Shift; onDone: () => void }) {
         ))}
       </div>
       <p className="muted">
-        Times are in your browser's time zone. New times are published to every centre of the shift,
-        so admit cards drawn from here on show them.
+        Times are in your browser's time zone ({browserTimeZone()}). New times are published to
+        every centre of the shift, so admit cards drawn from here on show them.
       </p>
       <ErrorText error={action.error} />
       <div className="row">
@@ -501,7 +506,7 @@ function Nearby() {
     setFrom(code);
     setNearby((latest?.policy[code] ?? []).join(', '));
     setPublished(null);
-    action.setError(null);
+    action.reset();
   };
 
   const submit = async (e: FormEvent) => {
@@ -522,14 +527,15 @@ function Nearby() {
     const saved = await action.run((key) =>
       api<ProximityPolicy>('/admin/catalog/proximity-policies', {
         token,
-        body: { policy: { ...latest.policy, [from]: list } },
+        // Made from the latest version: if another is published meanwhile, the catalog refuses this one (409).
+        body: { policy: { ...latest.policy, [from]: list }, baseVersion: latest.version },
         headers: { 'idempotency-key': key },
       }).then((p) => void (version = p.version)),
     );
-    if (saved) {
-      setPublished(version);
-      await queries.invalidateQueries({ queryKey: ['proximity', token] });
-    }
+    // Either way the latest version is read again: after a refusal the next attempt is made from it, keeping both
+    // changes.
+    if (saved) setPublished(version);
+    await queries.invalidateQueries({ queryKey: ['proximity', token] });
   };
 
   return (
@@ -629,7 +635,10 @@ function Districts() {
             <input
               name="districtCode"
               value={code}
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => {
+                setCode(e.target.value);
+                action.reset();
+              }}
               required
             />
           </label>

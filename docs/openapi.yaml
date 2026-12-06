@@ -680,6 +680,7 @@ paths:
         content: { application/json: { schema: { $ref: '#/components/schemas/ProximityPolicy' } } }
       responses:
         '201': { description: 'Version created; ProximityPolicyPublished emitted' }
+        '409': { description: 'baseVersion given and another version was published since (VERSION_CONFLICT)' }
         '422': { $ref: '#/components/responses/Unprocessable' }
   /admin/catalog/centres:
     get:
@@ -1902,6 +1903,7 @@ components:
       required: [policy]
       properties:
         version: { type: integer, readOnly: true }
+        baseVersion: { type: integer, writeOnly: true, description: 'On publish, the version this one was made from; refused with 409 if it is no longer the latest. Optional.' }
         policy:
           type: object
           description: District code to ordered list of nearby district codes

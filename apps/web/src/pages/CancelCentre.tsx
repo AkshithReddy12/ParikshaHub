@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 import { api, ApiError } from '../api';
-import { fromLocalInput } from '../setup';
+import { browserTimeZone, cancelBody, fromLocalInput, listed, toLocalInput } from '../setup';
 import type { CancelResult, District } from '../types';
 import { Badge, ErrorText, Loading, useAction, useToken } from '../ui';
 import { useCentres } from './ExamSetup';
@@ -33,7 +33,7 @@ export function CancelCentre() {
     setPicked([]);
     setSure(false);
     setResult(null);
-    action.setError(null);
+    action.reset();
   };
 
   const submit = async (e: FormEvent) => {
@@ -50,12 +50,7 @@ export function CancelCentre() {
     const done = await action.run((key) =>
       api<CancelResult>(`/admin/centres/${encodeURIComponent(centre.code)}/cancel`, {
         token,
-        body: {
-          // All of the centre's shifts are sent as "every shift" so a shift added later is not left out by accident.
-          ...(picked.length < centre.shifts.length ? { shiftIds: picked } : {}),
-          reason: reason.trim(),
-          ...(effectiveAt ? { effectiveAt } : {}),
-        },
+        body: cancelBody(picked, reason, effectiveAt),
         headers: { 'idempotency-key': key },
       }).then((r) => void (answer = r)),
     );
@@ -155,10 +150,11 @@ export function CancelCentre() {
                 />
               </label>
               <label>
-                Unusable since (optional, not in the future)
+                Unusable since (optional, not in the future; {browserTimeZone()})
                 <input
                   type="datetime-local"
                   name="effectiveAt"
+                  max={toLocalInput(new Date().toISOString())}
                   value={effective}
                   onChange={(e) => setEffective(e.target.value)}
                 />
@@ -182,7 +178,9 @@ export function CancelCentre() {
               >
                 {action.busy
                   ? 'Cancelling…'
-                  : `Cancel ${picked.length} shift${picked.length === 1 ? '' : 's'}`}
+                  : picked.length === 0
+                    ? 'Tick the shifts to cancel'
+                    : `Cancel ${listed([...picked].sort())} at ${centre.code} · ${centre.name}`}
               </button>
             </div>
           </>

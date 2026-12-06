@@ -141,3 +141,26 @@ describe('exam setup checks (as the catalog checks them)', () => {
     expect(fromLocalInput('not a time')).toBeNull();
   });
 });
+
+describe('centre cancellation request', () => {
+  it('always names the ticked shifts, even when they are all of them', async () => {
+    const { cancelBody } = await import('./setup');
+    // Every shift the page listed is ticked: still the list, never "every shift" (which would take one added since).
+    expect(cancelBody(['S3', 'S1', 'S2'], '  Flooded  ', null)).toEqual({
+      shiftIds: ['S1', 'S2', 'S3'],
+      reason: 'Flooded',
+    });
+    expect(cancelBody(['S2'], 'Flooded', '2027-03-11T04:00:00.000Z')).toEqual({
+      shiftIds: ['S2'],
+      reason: 'Flooded',
+      effectiveAt: '2027-03-11T04:00:00.000Z',
+    });
+  });
+
+  it('names the shifts in the button', async () => {
+    const { listed } = await import('./setup');
+    expect(listed(['S1'])).toBe('S1');
+    expect(listed(['S1', 'S3'])).toBe('S1 and S3');
+    expect(listed(['S1', 'S2', 'S3'])).toBe('S1, S2 and S3');
+  });
+});
