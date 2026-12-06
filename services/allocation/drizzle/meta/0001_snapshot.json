@@ -1,0 +1,871 @@
+{
+  "id": "40f3f014-dbe8-4f11-9cf0-43d671a34f84",
+  "prevId": "54feecb2-b777-4f58-b616-eb1b80b61d23",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.alloc_candidate": {
+      "name": "alloc_candidate",
+      "schema": "",
+      "columns": {
+        "candidate_id": {
+          "name": "candidate_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "application_id": {
+          "name": "application_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "exam_id": {
+          "name": "exam_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "submitted_at": {
+          "name": "submitted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "district_prefs": {
+          "name": "district_prefs",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "needs_ground_floor": {
+          "name": "needs_ground_floor",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "needs_scribe": {
+          "name": "needs_scribe",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fee_settled": {
+          "name": "fee_settled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        }
+      },
+      "indexes": {
+        "alloc_candidate_eligible": {
+          "name": "alloc_candidate_eligible",
+          "columns": [
+            {
+              "expression": "exam_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "submitted_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "application_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"alloc_candidate\".\"fee_settled\"",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "alloc_candidate_application_id_unique": {
+          "name": "alloc_candidate_application_id_unique",
+          "nullsNotDistinct": false,
+          "columns": ["application_id"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.alloc_proximity": {
+      "name": "alloc_proximity",
+      "schema": "",
+      "columns": {
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "district_code": {
+          "name": "district_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "nearby": {
+          "name": "nearby",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "alloc_proximity_version_district_code_pk": {
+          "name": "alloc_proximity_version_district_code_pk",
+          "columns": ["version", "district_code"]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.alloc_settled_fee": {
+      "name": "alloc_settled_fee",
+      "schema": "",
+      "columns": {
+        "application_id": {
+          "name": "application_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.allocation": {
+      "name": "allocation",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "candidate_id": {
+          "name": "candidate_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "exam_id": {
+          "name": "exam_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "centre_shift_id": {
+          "name": "centre_shift_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seat_kind": {
+          "name": "seat_kind",
+          "type": "seat_kind",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "allocation_version": {
+          "name": "allocation_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "active": {
+          "name": "active",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "from_released": {
+          "name": "from_released",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "superseded_by_run": {
+          "name": "superseded_by_run",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "one_active_seat": {
+          "name": "one_active_seat",
+          "columns": [
+            {
+              "expression": "candidate_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "exam_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"allocation\".\"active\"",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "allocation_by_run": {
+          "name": "allocation_by_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "allocation_superseded_by_run": {
+          "name": "allocation_superseded_by_run",
+          "columns": [
+            {
+              "expression": "superseded_by_run",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"allocation\".\"superseded_by_run\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "allocation_active_by_shift": {
+          "name": "allocation_active_by_shift",
+          "columns": [
+            {
+              "expression": "centre_shift_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"allocation\".\"active\"",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "allocation_run_id_allocation_run_id_fk": {
+          "name": "allocation_run_id_allocation_run_id_fk",
+          "tableFrom": "allocation",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["run_id"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "allocation_centre_shift_id_seat_counter_centre_shift_id_fk": {
+          "name": "allocation_centre_shift_id_seat_counter_centre_shift_id_fk",
+          "tableFrom": "allocation",
+          "tableTo": "seat_counter",
+          "columnsFrom": ["centre_shift_id"],
+          "columnsTo": ["centre_shift_id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "allocation_superseded_by_run_allocation_run_id_fk": {
+          "name": "allocation_superseded_by_run_allocation_run_id_fk",
+          "tableFrom": "allocation",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["superseded_by_run"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "allocation_candidate_version": {
+          "name": "allocation_candidate_version",
+          "nullsNotDistinct": false,
+          "columns": ["candidate_id", "exam_id", "allocation_version"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.allocation_exception": {
+      "name": "allocation_exception",
+      "schema": "",
+      "columns": {
+        "candidate_id": {
+          "name": "candidate_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resolved_run_id": {
+          "name": "resolved_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "allocation_exception_run_id_allocation_run_id_fk": {
+          "name": "allocation_exception_run_id_allocation_run_id_fk",
+          "tableFrom": "allocation_exception",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["run_id"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "allocation_exception_resolved_run_id_allocation_run_id_fk": {
+          "name": "allocation_exception_resolved_run_id_allocation_run_id_fk",
+          "tableFrom": "allocation_exception",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["resolved_run_id"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "allocation_exception_candidate_id_run_id_pk": {
+          "name": "allocation_exception_candidate_id_run_id_pk",
+          "columns": ["candidate_id", "run_id"]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "reason_known": {
+          "name": "reason_known",
+          "value": "\"allocation_exception\".\"reason\" IN ('NO_ACCESSIBLE_SEAT', 'NO_SEAT_IN_RANGE')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.allocation_run": {
+      "name": "allocation_run",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "exam_id": {
+          "name": "exam_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_no": {
+          "name": "run_no",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "type": {
+          "name": "type",
+          "type": "run_type",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "snapshot_id": {
+          "name": "snapshot_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "parent_run_id": {
+          "name": "parent_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "verify_of": {
+          "name": "verify_of",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "algorithm_version": {
+          "name": "algorithm_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cause": {
+          "name": "cause",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "run_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "result_hash": {
+          "name": "result_hash",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "total": {
+          "name": "total",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "written": {
+          "name": "written",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "allocated_count": {
+          "name": "allocated_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "exception_count": {
+          "name": "exception_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "summary": {
+          "name": "summary",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "publish_cursor": {
+          "name": "publish_cursor",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "published_at": {
+          "name": "published_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requested_by": {
+          "name": "requested_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "approved_by": {
+          "name": "approved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "computed_at": {
+          "name": "computed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "finalised_at": {
+          "name": "finalised_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "error": {
+          "name": "error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "one_live_base_run": {
+          "name": "one_live_base_run",
+          "columns": [
+            {
+              "expression": "exam_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"allocation_run\".\"type\" = 'BASE' AND \"allocation_run\".\"verify_of\" IS NULL AND \"allocation_run\".\"status\" <> 'FAILED'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "allocation_run_snapshot_id_allocation_snapshot_id_fk": {
+          "name": "allocation_run_snapshot_id_allocation_snapshot_id_fk",
+          "tableFrom": "allocation_run",
+          "tableTo": "allocation_snapshot",
+          "columnsFrom": ["snapshot_id"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "allocation_run_parent_run_id_allocation_run_id_fk": {
+          "name": "allocation_run_parent_run_id_allocation_run_id_fk",
+          "tableFrom": "allocation_run",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["parent_run_id"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "allocation_run_verify_of_allocation_run_id_fk": {
+          "name": "allocation_run_verify_of_allocation_run_id_fk",
+          "tableFrom": "allocation_run",
+          "tableTo": "allocation_run",
+          "columnsFrom": ["verify_of"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "allocation_run_no": {
+          "name": "allocation_run_no",
+          "nullsNotDistinct": false,
+          "columns": ["exam_id", "run_no"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "base_has_no_parent": {
+          "name": "base_has_no_parent",
+          "value": "(\"allocation_run\".\"type\" = 'BASE') = (\"allocation_run\".\"parent_run_id\" IS NULL)"
+        },
+        "written_within_total": {
+          "name": "written_within_total",
+          "value": "\"allocation_run\".\"total\" IS NULL OR \"allocation_run\".\"written\" <= \"allocation_run\".\"total\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.allocation_snapshot": {
+      "name": "allocation_snapshot",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "exam_id": {
+          "name": "exam_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "frozen_at": {
+          "name": "frozen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "proximity_version": {
+          "name": "proximity_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "candidate_count": {
+          "name": "candidate_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "centre_shift_count": {
+          "name": "centre_shift_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "snapshot_hash": {
+          "name": "snapshot_hash",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "object_key": {
+          "name": "object_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "config_fingerprint": {
+          "name": "config_fingerprint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.seat_counter": {
+      "name": "seat_counter",
+      "schema": "",
+      "columns": {
+        "centre_shift_id": {
+          "name": "centre_shift_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "exam_id": {
+          "name": "exam_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "district_code": {
+          "name": "district_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "centre_code": {
+          "name": "centre_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "shift_id": {
+          "name": "shift_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cap_general": {
+          "name": "cap_general",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cap_ground_floor": {
+          "name": "cap_ground_floor",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cap_scribe": {
+          "name": "cap_scribe",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "used_general": {
+          "name": "used_general",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "used_ground_floor": {
+          "name": "used_ground_floor",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "used_scribe": {
+          "name": "used_scribe",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "released_gf_to_general": {
+          "name": "released_gf_to_general",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "config_version": {
+          "name": "config_version",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "seat_counter_exam": {
+          "name": "seat_counter_exam",
+          "columns": [
+            {
+              "expression": "exam_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "status_known": {
+          "name": "status_known",
+          "value": "\"seat_counter\".\"status\" IN ('ACTIVE', 'CANCELLED')"
+        },
+        "caps_valid": {
+          "name": "caps_valid",
+          "value": "\"seat_counter\".\"cap_general\" >= 0 AND \"seat_counter\".\"cap_ground_floor\" >= 0 AND \"seat_counter\".\"cap_scribe\" >= 0 AND \"seat_counter\".\"cap_scribe\" <= \"seat_counter\".\"cap_ground_floor\""
+        },
+        "used_non_negative": {
+          "name": "used_non_negative",
+          "value": "\"seat_counter\".\"used_general\" >= 0 AND \"seat_counter\".\"used_ground_floor\" >= 0 AND \"seat_counter\".\"used_scribe\" >= 0 AND \"seat_counter\".\"released_gf_to_general\" >= 0"
+        },
+        "scribe_within_cap": {
+          "name": "scribe_within_cap",
+          "value": "\"seat_counter\".\"used_scribe\" <= \"seat_counter\".\"cap_scribe\""
+        },
+        "scribe_within_ground_floor": {
+          "name": "scribe_within_ground_floor",
+          "value": "\"seat_counter\".\"used_scribe\" <= \"seat_counter\".\"used_ground_floor\""
+        },
+        "ground_floor_within_cap": {
+          "name": "ground_floor_within_cap",
+          "value": "\"seat_counter\".\"used_ground_floor\" + \"seat_counter\".\"released_gf_to_general\" <= \"seat_counter\".\"cap_ground_floor\""
+        },
+        "general_within_cap": {
+          "name": "general_within_cap",
+          "value": "\"seat_counter\".\"used_general\" <= \"seat_counter\".\"cap_general\" + \"seat_counter\".\"released_gf_to_general\""
+        }
+      },
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {
+    "public.run_status": {
+      "name": "run_status",
+      "schema": "public",
+      "values": ["QUEUED", "RUNNING", "COMPUTED", "FINALISED", "FAILED"]
+    },
+    "public.run_type": {
+      "name": "run_type",
+      "schema": "public",
+      "values": ["BASE", "DELTA"]
+    },
+    "public.seat_kind": {
+      "name": "seat_kind",
+      "schema": "public",
+      "values": ["GENERAL", "GROUND_FLOOR", "SCRIBE"]
+    }
+  },
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

@@ -396,7 +396,7 @@ _TODO — updated as each scenario lands._
 |---|---|---|---|---|
 | 1 | Payment timeout, then two success callbacks an hour apart: one charge, PAID once | done | `services/payment/src/payment.int.test.ts` (platform clock, 40 concurrent callbacks), `tests/e2e/scenario1-payment.e2e.test.ts` (whole stack) | — |
 | 2 | Base allocation run: capacity, accessibility first, same result twice, resumable; exceptions resolved | done | `services/allocation/src/allocate.test.ts` (rules, random capacity checks, resolution order), `services/allocation/src/allocation.int.test.ts` (same seed in two databases, capacity and accessibility checks, kill and resume, verifyOnly, resolution run, runs that fail or are discarded), `services/allocation/src/scale.int.test.ts` (9 lakh, on request), `tests/e2e/scenario2-allocation.e2e.test.ts` (whole stack) | — |
-| 3 | | not started | | |
+| 3 | Centre cancelled three days before: exactly its candidates moved (diff = those rows), their old cards invalid in the QR check, new cards READY, one notification each | done (sample size) | `services/catalog/src/catalog.int.test.ts` (cancel once, again emits nothing, started shift refused, stays cancelled), `services/allocation/src/allocate.test.ts` (D-16 order, accessibility first, deterministic), `services/allocation/src/relocation.int.test.ts` (30 in the cancelled shift and 30 others: exactly 30 rows changed, D-16 steps, 2 withdrawn as exceptions, one AllocationChanged each, discard gives the seats back, worker killed mid-write, a stale run refused at approval), `services/notification/src/notification.int.test.ts` (one notice per version, redelivery), `tests/e2e/scenario3-cancel.e2e.test.ts` (whole stack: cancel → relocation → approval → cards and QR → notifications) | — |
 | 4 | Card worker killed halfway: no card missing, none generated twice | done | `services/admitcard/src/admitcard.int.test.ts` (worker killed at the 15th of 30 cards, duplicate job, lost job resent by the gap checker, own card only, bad photo), `services/admitcard/src/render.test.ts` (deterministic PDF, QR token), `tests/e2e/scenario4-cards.e2e.test.ts` (whole stack) | — |
 | 5 | Photo changed after the card: only that card regenerated, on the priority queue ahead of the bulk run; the old card invalid in the public QR check within 60 s | done | `services/application/src/application.int.test.ts` (change after the deadlines, cutoff from the shift start, retry with the same key, same photo again, two quick changes, audit rows, refusal at the cutoff), `services/admitcard/src/reissue.int.test.ts` (30 cards: two photos changed mid-release redrawn while 19 bulk cards still waited; repeated and older events; reallocation, withdrawal, reseat, unknown venue; lost reissue resent on the priority queue), `services/public-read/src/public-read.int.test.ts` (FR-CARD-010 fields only, events in any order, Redis down), `tests/e2e/scenario5-photo.e2e.test.ts` (whole stack) | — |
 | 6 | | not started | | |
@@ -407,9 +407,16 @@ _TODO — updated as each scenario lands._
 
 ## 9. Known bugs and limitations
 
-- Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval"), delta
-  runs on cancellation (Scenario 3) and `ApplicationCorrected` changes to preferences are not built yet. Exceptions
-  are resolved by a resolution run (nearest free seat), not one by one by an administrator.
+- Allocation: one base run per exam. A second base run after finalisation (FR-ALLOC-007 "explicit approval") and
+  `ApplicationCorrected` changes to preferences are not built yet. Exceptions are resolved by a resolution run
+  (nearest free seat), not one by one by an administrator.
+- Centre cancellation (Scenario 3): measured at sample size (30 moved, operations.md §2.1), not with 900. The
+  relocation run needs the controller's approval, like every run, so cards change only after that. A run computed
+  before a cancellation that still seats someone in the cancelled shift is refused at approval and must be discarded
+  and run again by hand; a relocation run discarded by mistake is asked for again by hand
+  (`relocateCancelled`). `effectiveAt` is recorded, not scheduled: the cancellation takes effect when it is made.
+  There is no un-cancel. Notifications go to a log sink (one row per candidate per allocation version); WhatsApp, SMS,
+  receipts and the base-run "allocation and card ready" notice come with Scenario 13.
 - A capacity cut below seats already claimed fails the seat checks in allocation's projection and goes to the DLQ;
   catalog does not yet refuse it up front (it does not know claimed seats).
 - The run holds the whole snapshot in memory: 463 MB peak for 9 lakh candidates locally (heap capped at 512 MB in the
@@ -423,7 +430,7 @@ _TODO — updated as each scenario lands._
   (`CentreShiftConfigured`) does not reissue the cards already printed for that centre-shift; only a candidate's own
   photo, seat or application version does. `cardReissue` in the response says whether the candidate holds a seat, not
   whether a card was already made (before the release the first card simply uses the new photo). The candidate is not
-  notified yet (notification is a later scenario). The public QR check answers from Postgres behind a 10-second Redis
+  notified of a photo change yet (Scenario 13). The public QR check answers from Postgres behind a 10-second Redis
   cache that the projection drops on every change; card status and results in public-read come later. Its limit of 30
   checks a minute per client address would throttle gate staff scanning behind one shared address; a real deployment
   would give invigilators the authenticated scan (FR-CARD-011, not built) or raise the limit for known addresses.

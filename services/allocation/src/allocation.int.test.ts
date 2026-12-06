@@ -432,7 +432,7 @@ describe('runs that cannot finish (they fail or are discarded, and the exam can 
   const controller = signIdentity({ userId: randomUUID(), role: 'CONTROLLER' }, SECRET);
   const deliver = (type: string, payload: object) =>
     env.database.db.transaction((tx) =>
-      project(
+      project({ outbox: out, clock })(
         { type, payload, aggregate: { type: 'X', id: randomUUID(), version: 1 } } as Envelope,
         {
           tx,
@@ -663,11 +663,14 @@ describe('projections: eligible candidates and capacity from events', () => {
   let env: Env;
   const deliver = (type: string, payload: object, id = randomUUID()) =>
     env.database.db.transaction((tx) =>
-      project({ type, payload, aggregate: { type: 'X', id, version: 1 } } as Envelope, {
-        tx,
-        attempt: 1,
-        gap: false,
-      }),
+      project({ outbox: out, clock })(
+        { type, payload, aggregate: { type: 'X', id, version: 1 } } as Envelope,
+        {
+          tx,
+          attempt: 1,
+          gap: false,
+        },
+      ),
     );
   const submitted = (applicationId: string, candidateId: string) => ({
     applicationId,

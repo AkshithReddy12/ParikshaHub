@@ -144,7 +144,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | Event | v | Payload | Consumers |
 |---|---|---|---|
 | `CentreShiftConfigured` | 1.0 | `centreShiftId, examId, centreCode, districtCode, shiftId, generalSeats, groundFloorSeats, scribeSlots, status, venue{name,address,startsAt,reportingAt,gateClosesAt}, version` (full state; emitted on every capacity, venue or shift-time change) | allocation, admitcard, application (shift start for the photo cutoff) |
-| `CentreCancelled` | 1.0 | `centreShiftIds[], reason, effectiveAt` | allocation |
+| `CentreCancelled` | 1.0 | `examId, centreCode, centreShiftIds[], reason, effectiveAt`: the shifts this cancellation made `CANCELLED` (one event per exam). Aggregate `Centre`/`{centreCode}:{examId}`, version = the centre's version. The same transaction re-publishes each shift's `CentreShiftConfigured` with `status: CANCELLED`. A shift already cancelled emits nothing | allocation (marks the shifts cancelled for good, queues a relocation run) |
 | `ProximityPolicyPublished` | 1.0 | `version, policy{district: nearby[]}` | allocation |
 | `PostConfigured` | 1.0 | `postId, departmentId, title, vacancies` | results |
 | `DepartmentConfigured` | 1.0 | `departmentId, name, webhookUrl` | notification |
@@ -168,7 +168,7 @@ Notation: `?` = optional. All IDs are strings. Money is integer paise. Every eve
 | Event | v | Payload | Consumers |
 |---|---|---|---|
 | `AllocationRunCompleted` | 1.0 | `runId, examId, runNo, type, snapshotHash, algorithmVersion, resultHash, allocatedCount, exceptionCount` | (history, admin) |
-| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, application (photo cutoff), scanning, evaluation, notification |
+| `AllocationChanged` | 1.0 | `candidateId, examId, allocationVersion, runId, centreShiftId?, seatKind?, active, reason` (full state; `centreShiftId` absent and `active: false` = withdrawn; `reason` `BASE_RUN` for the base run, `EXCEPTION_RESOLVED` for a resolution run, `CENTRE_CANCELLED` for a relocation run: a new seat for a candidate of a cancelled shift, or the withdrawal of their seat when no free seat was found). Aggregate `Allocation`/`candidateId`, version = `allocationVersion`. Emitted only after the controller approves the run | admitcard, application (photo cutoff), scanning, evaluation, notification |
 | `AllocationExceptionRaised` | 1.0 | `candidateId, examId, runId, reason` (`NO_ACCESSIBLE_SEAT` / `NO_SEAT_IN_RANGE`), written with the run's chunk | (admin) |
 
 ### admitcard
@@ -221,6 +221,10 @@ service that reads it is built (Scenario 12); until then the marks are in evalua
 | `SelectionChanged` | 1.0 | `examId, revision, departmentId, added[], removed[], changed[]` | notification (department delivery) |
 
 ### notification
+
+The notification service consumes `AllocationChanged` (built with Scenario 3): every version other than a base-run
+seat creates one notification, id `{candidateId}:AllocationChanged:{allocationVersion}` (FR-NOT-003), so a redelivered
+or replayed event never notifies twice. Until the WhatsApp and SMS adapters (Scenario 13) it goes to a log sink.
 
 | Event | v | Payload | Consumers |
 |---|---|---|---|

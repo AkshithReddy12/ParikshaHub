@@ -12,11 +12,11 @@ import {
   type Identity,
 } from '@ph/platform';
 import type { Outbox, Tx } from '@ph/platform/events';
-import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import type { Express, Request } from 'express';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { ALGORITHM_VERSION, RESOLVE_VERSION } from './allocate.js';
+import { ALGORITHM_VERSION, RELOCATE_VERSION, RESOLVE_VERSION } from './allocate.js';
 import {
   QUEUES,
   ROLLBACKABLE,
@@ -29,6 +29,7 @@ import {
 } from './runs.js';
 import {
   allocCandidate,
+  allocation,
   allocationException,
   allocationRun,
   allocationSnapshot,
@@ -47,6 +48,17 @@ export interface AllocationDeps {
 
 const PAGE = 500;
 
+type ChangeRow = {
+  candidate_id: string;
+  allocation_version: number;
+  centre_shift_id: string;
+  seat_kind: string;
+  placed: boolean;
+  from_shift: string | null;
+  from_kind: string | null;
+  from_version: number | null;
+};
+
 const runBody = z
   .object({
     examId: z.string().min(1).max(64),
@@ -55,10 +67,18 @@ const runBody = z
     runId: z.uuid().optional(),
     /** A resolution run: seat the exceptions of the finalised runs in the nearest free seats (FR-ALLOC-009). */
     resolveExceptions: z.boolean().default(false),
+    /**
+     * A relocation run: move the candidates still seated in cancelled centre-shifts (FR-ALLOC-008). Queued by itself
+     * on `CentreCancelled`; asked for by hand after a relocation run was discarded.
+     */
+    relocateCancelled: z.boolean().default(false),
   })
-  .refine((b) => !(b.verifyOnly && b.resolveExceptions), {
-    message: 'verifyOnly and resolveExceptions cannot be combined',
-  })
+  .refine(
+    (b) => [b.verifyOnly, b.resolveExceptions, b.relocateCancelled].filter(Boolean).length <= 1,
+    {
+      message: 'verifyOnly, resolveExceptions and relocateCancelled cannot be combined',
+    },
+  )
   .refine((b) => b.verifyOnly || b.runId === undefined, {
     message: 'runId names the run to verify; it needs verifyOnly',
   });
@@ -137,6 +157,21 @@ export async function requestRun(
       algorithmVersion: target.algorithmVersion,
       cause: { verify: target.id },
     };
+  } else if (input.relocateCancelled) {
+    if (base?.status !== 'FINALISED') {
+      throw new HttpError(
+        409,
+        'NO_FINALISED_RUN',
+        'Candidates are relocated after the base run is finalised',
+      );
+    }
+    values = {
+      ...common,
+      type: 'DELTA',
+      parentRunId: base.id,
+      algorithmVersion: RELOCATE_VERSION,
+      cause: { relocateCancelled: true },
+    };
   } else if (input.resolveExceptions) {
     if (base?.status !== 'FINALISED') {
       throw new HttpError(
@@ -183,6 +218,46 @@ export async function requestRun(
 }
 
 /**
+ * Queues a relocation run for an exam after `CentreCancelled` (FR-ALLOC-008), in the projection's transaction. The run
+ * moves every candidate still seated in a cancelled centre-shift when it freezes its input, so one run per
+ * cancellation is enough and a run queued for an earlier cancellation picks up a later one too. Before the base run
+ * is finalised there is nothing to move: a base run that has not frozen its input leaves cancelled shifts out, one
+ * still writing fails on the changed capacities, and a computed one cannot be approved with seats in a cancelled
+ * shift. Returns the run, or undefined when none was needed.
+ */
+export async function queueRelocation(
+  tx: Tx,
+  deps: Pick<AllocationDeps, 'outbox' | 'clock'>,
+  examId: string,
+  cause: Record<string, unknown>,
+): Promise<RunRow | undefined> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`allocation-runs:${examId}`}))`);
+  const runs = await tx
+    .select()
+    .from(allocationRun)
+    .where(and(eq(allocationRun.examId, examId), isNull(allocationRun.verifyOf)));
+  const base = runs.find((r) => r.type === 'BASE' && r.status !== 'FAILED');
+  if (base?.status !== 'FINALISED') return undefined;
+  const [run] = await tx
+    .insert(allocationRun)
+    .values({
+      id: randomUUID(),
+      examId,
+      runNo: await nextRunNo(tx, examId),
+      type: 'DELTA',
+      parentRunId: base.id,
+      algorithmVersion: RELOCATE_VERSION,
+      cause,
+      status: 'QUEUED',
+      requestedBy: 'system:CentreCancelled',
+      createdAt: deps.clock.now(),
+    })
+    .returning();
+  await deps.outbox.addJob(tx, QUEUES.runs, runJob(run!.id));
+  return run!;
+}
+
+/**
  * Discards a run that is queued, running or computed (never a finalised one): it ends FAILED and its seat claims,
  * exceptions and resolutions are rolled back, so the exam can be run again. A worker still writing the run stops at
  * its next chunk. Discarding twice changes nothing.
@@ -219,6 +294,26 @@ export async function approveRun(
   if (run.status === 'FINALISED') return run;
   if (run.status !== 'COMPUTED' || run.verifyOf) {
     throw new HttpError(409, 'RUN_NOT_APPROVABLE', `A ${run.status} run cannot be approved`);
+  }
+  // A centre-shift cancelled after the run was computed: its seats there are gone (FR-CENT-002).
+  const [stale] = await tx
+    .select({ centreShiftId: allocation.centreShiftId })
+    .from(allocation)
+    .innerJoin(seatCounter, eq(seatCounter.centreShiftId, allocation.centreShiftId))
+    .where(
+      and(
+        eq(allocation.runId, runId),
+        eq(allocation.active, true),
+        eq(seatCounter.status, 'CANCELLED'),
+      ),
+    )
+    .limit(1);
+  if (stale) {
+    throw new HttpError(
+      409,
+      'CENTRE_CANCELLED',
+      `The run seats candidates in ${stale.centreShiftId}, cancelled since; discard it and run again`,
+    );
   }
   const [finalised] = await tx
     .update(allocationRun)
@@ -285,6 +380,42 @@ export function buildAllocation(deps: AllocationDeps): Express {
         res.json((await withHashes([run]))[0]);
       });
 
+      // What a delta run changes, one row per candidate (FR-ALLOC-008): the seat they had, the seat they get (none:
+      // withdrawn, an exception). A relocation run's rows are exactly the candidates of the cancelled shifts.
+      app.get('/admin/allocation/runs/:runId/changes', reader, async (req, res) => {
+        const runId = z.uuid().safeParse(req.params.runId);
+        if (!runId.success) throw notFound();
+        const cursor = z.uuid().optional().parse(req.query.cursor);
+        const [run] = await db.select().from(allocationRun).where(eq(allocationRun.id, runId.data));
+        if (!run) throw notFound();
+        const { rows } = await db.execute<ChangeRow>(sql`
+          SELECT a.candidate_id, a.allocation_version, a.centre_shift_id, a.seat_kind,
+                 (a.active OR a.superseded_by_run IS NOT NULL) AS placed,
+                 f.centre_shift_id AS from_shift, f.seat_kind AS from_kind, f.allocation_version AS from_version
+            FROM allocation a
+            LEFT JOIN allocation f ON f.superseded_by_run = a.run_id AND f.candidate_id = a.candidate_id
+                                  AND f.exam_id = a.exam_id
+           WHERE a.run_id = ${run.id} AND (${cursor ?? null}::uuid IS NULL OR a.candidate_id > ${cursor ?? null}::uuid)
+           ORDER BY a.candidate_id
+           LIMIT ${PAGE}`);
+        res.json({
+          runId: run.id,
+          items: rows.map((r) => ({
+            candidateId: r.candidate_id,
+            allocationVersion: r.allocation_version,
+            from: r.from_shift
+              ? {
+                  centreShiftId: r.from_shift,
+                  seatKind: r.from_kind,
+                  allocationVersion: r.from_version,
+                }
+              : null,
+            to: r.placed ? { centreShiftId: r.centre_shift_id, seatKind: r.seat_kind } : null,
+          })),
+          nextCursor: rows.length === PAGE ? rows.at(-1)!.candidate_id : null,
+        });
+      });
+
       app.post('/admin/allocation/runs/:runId/approve', controller, async (req, res) => {
         const runId = z.uuid().safeParse(req.params.runId);
         if (!runId.success) throw notFound();
@@ -320,7 +451,7 @@ export function buildAllocation(deps: AllocationDeps): Express {
         res.status(result.statusCode).json(result.body);
       });
 
-      // Unplaced candidates of the exam's base run, with reason codes (FR-ALLOC-009).
+      // Unplaced candidates of the exam's base run and of its relocation runs, with reason codes (FR-ALLOC-009).
       app.get('/admin/allocation/exceptions', reader, async (req, res) => {
         const query = z
           .object({ examId: z.string().min(1), cursor: z.uuid().optional() })
@@ -340,9 +471,24 @@ export function buildAllocation(deps: AllocationDeps): Express {
           res.json({ runId: null, items: [], nextCursor: null });
           return;
         }
+        const sources = await db
+          .select({ id: allocationRun.id })
+          .from(allocationRun)
+          .where(
+            and(
+              eq(allocationRun.examId, query.examId),
+              isNull(allocationRun.verifyOf),
+              ne(allocationRun.status, 'FAILED'),
+              or(
+                eq(allocationRun.type, 'BASE'),
+                eq(allocationRun.algorithmVersion, RELOCATE_VERSION),
+              ),
+            ),
+          );
         const rows = await db
           .select({
             candidateId: allocationException.candidateId,
+            runId: allocationException.runId,
             reason: allocationException.reason,
             applicationId: allocCandidate.applicationId,
             districtPrefs: allocCandidate.districtPrefs,
@@ -353,12 +499,15 @@ export function buildAllocation(deps: AllocationDeps): Express {
           .leftJoin(allocCandidate, eq(allocCandidate.candidateId, allocationException.candidateId))
           .where(
             and(
-              eq(allocationException.runId, base.id),
+              inArray(
+                allocationException.runId,
+                sources.map((r) => r.id),
+              ),
               isNull(allocationException.resolvedRunId),
               ...(query.cursor ? [gt(allocationException.candidateId, query.cursor)] : []),
             ),
           )
-          .orderBy(asc(allocationException.candidateId))
+          .orderBy(asc(allocationException.candidateId), asc(allocationException.runId))
           .limit(PAGE);
         res.json({
           runId: base.id,

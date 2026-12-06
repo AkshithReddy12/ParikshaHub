@@ -203,6 +203,11 @@ export const allocation = pgTable(
     active: boolean('active').notNull(),
     /** A resolution run took back a ground-floor seat the base run had released (undone if the run is discarded). */
     fromReleased: boolean('from_released').notNull().default(false),
+    /**
+     * The relocation run that took this seat away (its centre-shift was cancelled). Set with `active` false in the same
+     * chunk; if that run is discarded, the seat is active again.
+     */
+    supersededByRun: uuid('superseded_by_run').references((): AnyPgColumn => allocationRun.id),
   },
   (t) => [
     unique('allocation_candidate_version').on(t.candidateId, t.examId, t.allocationVersion),
@@ -211,6 +216,13 @@ export const allocation = pgTable(
       .on(t.candidateId, t.examId)
       .where(sql`${t.active}`),
     index('allocation_by_run').on(t.runId, t.id),
+    index('allocation_superseded_by_run')
+      .on(t.supersededByRun)
+      .where(sql`${t.supersededByRun} IS NOT NULL`),
+    // A relocation run's candidates: active seats in a centre-shift (cancelled ones are few).
+    index('allocation_active_by_shift')
+      .on(t.centreShiftId)
+      .where(sql`${t.active}`),
   ],
 );
 

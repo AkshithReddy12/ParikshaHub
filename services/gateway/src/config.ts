@@ -39,6 +39,7 @@ export const gatewayEnvSchema = baseEnvSchema
       SCANNING_URL: url.optional(),
       EVALUATION_URL: url.optional(),
       PUBLIC_READ_URL: url.optional(),
+      NOTIFICATION_URL: url.optional(),
       /** Simulator control APIs, for PUT /test/faults/{simulator}. */
       SIMULATOR_URL_PAYMENT: url.optional(),
       SIMULATOR_URL_SMS: url.optional(),

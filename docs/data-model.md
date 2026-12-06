@@ -320,7 +320,9 @@ CREATE TABLE centre_shift (
 );
 -- Total seats = general_seats + ground_floor_seats. Brief range 200..1,200 is validated in the API.
 -- Each change to a centre-shift (capacity, venue, shift times) increments its version and emits
--- CentreShiftConfigured with the full state.
+-- CentreShiftConfigured with the full state. POST /admin/centres/{code}/cancel sets status CANCELLED for good (a
+-- later capacity change keeps it), bumps the centre's and each shift's version, writes config_change rows with the
+-- reason, and emits CentreCancelled in the same transaction (FR-CENT-003). A shift that has started is refused.
 CREATE TABLE config_change (                                  -- audit of every change, FR-CENT-004
   seq           bigserial PRIMARY KEY,
   actor         text NOT NULL,                                -- user id from the gateway identity
@@ -505,8 +507,10 @@ CREATE TABLE seat_counter (
   CHECK (used_general <= cap_general + released_gf_to_general)
 );
 -- Every seat claim is an UPDATE of these counters in the same transaction as the allocation rows, so a claim that
--- would overfill fails in the database whatever the code does (FR-ALLOC-003). The CANCELLED check (no seats used
--- after a delta run) arrives with Scenario 3.
+-- would overfill fails in the database whatever the code does (FR-ALLOC-003). CANCELLED is final: allocation sets it
+-- from CentreCancelled and a later CentreShiftConfigured never sets it back. Seats are claimed only in ACTIVE shifts
+-- (a claim's UPDATE filters on status), and a run cannot be approved while it holds an active seat in a cancelled one.
+-- After the relocation run, a cancelled shift's used_* counters are 0.
 
 CREATE TABLE allocation_snapshot (
   id                 uuid PRIMARY KEY,                        -- = the run that froze it (a retry overwrites the same object)
@@ -531,7 +535,8 @@ CREATE TABLE allocation_run (
   parent_run_id      uuid REFERENCES allocation_run(id),
   verify_of          uuid REFERENCES allocation_run(id),      -- verifyOnly: recompute that run's snapshot, write nothing
   algorithm_version  text NOT NULL,
-  cause              jsonb NOT NULL,                          -- {"base":true}, {"resolveExceptions":true}, {"verify":id}
+  cause              jsonb NOT NULL,                          -- {"base":true}, {"resolveExceptions":true}, {"verify":id},
+                                                              -- {"centreCancelled":{...,"eventId"}}, {"relocateCancelled":true}
   status             run_status NOT NULL,
   result_hash        bytea,                                   -- sha256 over the algorithm version and every placement
   total              int,                                     -- candidates in the snapshot
@@ -567,10 +572,19 @@ CREATE TABLE allocation (
   allocation_version int  NOT NULL,                           -- 1, 2, ... per candidate
   active             boolean NOT NULL,
   from_released      boolean NOT NULL DEFAULT false,          -- resolution run took back a released ground-floor seat
+  superseded_by_run  uuid REFERENCES allocation_run(id),      -- the relocation run that took this seat away (its
+                                                              -- shift was cancelled); active again if that run is
+                                                              -- discarded
   UNIQUE (candidate_id, exam_id, allocation_version)
 );
 CREATE UNIQUE INDEX one_active_seat ON allocation (candidate_id, exam_id) WHERE active;   -- INV 3
 CREATE INDEX allocation_by_run ON allocation (run_id, id);    -- publishing in id order after approval
+CREATE INDEX allocation_superseded_by_run ON allocation (superseded_by_run) WHERE superseded_by_run IS NOT NULL;
+CREATE INDEX allocation_active_by_shift ON allocation (centre_shift_id) WHERE active;   -- a relocation run's candidates
+-- A relocation run (Scenario 3, FR-ALLOC-008): in each chunk's transaction, the chunk's candidates' seats in cancelled
+-- shifts become inactive with superseded_by_run set and those counters are decremented; then each candidate gets
+-- version + 1, active in a free seat, or inactive in the old shift (a withdrawal, with an allocation_exception).
+-- Nobody outside the cancelled shifts is in the snapshot, so no other row changes.
 
 CREATE TABLE allocation_exception (
   candidate_id       uuid NOT NULL,
@@ -1080,14 +1094,20 @@ CREATE TABLE contact (                                        -- projection from
   whatsapp_capable boolean NOT NULL,
   primary_channel text NOT NULL                               -- assigned per D-01 plan
 );
-CREATE TABLE notification (
-  id             text PRIMARY KEY,                            -- '{candidateId}:{type}:{sourceVersion}' (FR-NOT-003)
+CREATE TABLE notification (                                   -- built (Scenario 3)
+  id             text PRIMARY KEY,                            -- '{candidateId}:{event}:{sourceVersion}' (FR-NOT-003),
+                                                              -- e.g. '{candidateId}:AllocationChanged:2'
   candidate_id   uuid NOT NULL,
-  type           text NOT NULL,                               -- CARD_READY | CARD_REISSUED | RESULT_PUBLISHED | RESULT_REVISED | ...
+  exam_id        text NOT NULL,
+  type           text NOT NULL,                               -- SEAT_CHANGED | SEAT_WITHDRAWN (built);
+                                                              -- CARD_READY | CARD_REISSUED | RESULT_PUBLISHED | ...
   source_version text NOT NULL,
   template_data  jsonb NOT NULL,
+  channel        text NOT NULL DEFAULT 'LOG',                 -- LOG until the adapters below (Scenario 13)
   created_at     timestamptz NOT NULL
 );
+CREATE INDEX notification_candidate ON notification (candidate_id, created_at);
+-- Not built yet (Scenario 13): contact, channel_delivery, delivery_receipt, department_*.
 CREATE TYPE delivery_status AS ENUM ('QUEUED','SENDING','ACCEPTED','DELIVERED','PRESUMED_UNDELIVERED','REJECTED','FAILED_RETRYABLE');
 CREATE TABLE channel_delivery (
   id             text PRIMARY KEY,                            -- '{notificationId}:{channel}' = vendor idempotency key
@@ -1223,10 +1243,10 @@ Credentials per service and these grants are declared in `infra/seaweedfs/s3.jso
 |---|---|---|
 | application | seat and shift start (photo cutoff) | `AllocationChanged`, `CentreShiftConfigured` |
 | payment | application id, candidate, waiver claim | `ApplicationSubmitted` |
-| allocation | submitted_at, district prefs, accessibility, fee settled; capacities; proximity policy | `ApplicationSubmitted` (`ApplicationCorrected` later), `FeePaid/FeeWaived` (exam fee), `CentreShiftConfigured`, `ProximityPolicyPublished`, `CentreCancelled` (Scenario 3) |
+| allocation | submitted_at, district prefs, accessibility, fee settled; capacities; proximity policy | `ApplicationSubmitted` (`ApplicationCorrected` later), `FeePaid/FeeWaived` (exam fee), `CentreShiftConfigured`, `ProximityPolicyPublished`, `CentreCancelled` |
 | admitcard | printable fields, photo key/version; allocation; venue | `ApplicationSubmitted/Corrected`, `CandidatePhotoChanged`, `AllocationChanged`, `CentreShiftConfigured` |
 | scanning | expected roll numbers per shift | `AllocationChanged` |
 | evaluation | sheets + responses; attendance; candidate per roll | `SheetAccepted`, `SheetFlagged`, `AttendanceRecorded`, `AllocationChanged` |
 | results | dob, application id, name, post prefs; posts; normalised marks | `ApplicationSubmitted/Corrected`, `PostConfigured`, `NormalisationComputed` (marks read from `marksObjectKey`) |
-| notification | mobile, WhatsApp flag; department endpoints | `ApplicationSubmitted/Corrected`, `DepartmentConfigured` |
+| notification | seat changes and withdrawals (built); mobile, WhatsApp flag; department endpoints (later) | `AllocationChanged` (built); `ApplicationSubmitted/Corrected`, `DepartmentConfigured` (later) |
 | public-read | see §11: QR token status, masked name, centre, shift (built); card status, results, selections (later) | `AdmitCardReady`, `AdmitCardInvalidated`; later `CardJobQueued`, result and selection events |

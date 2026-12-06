@@ -1,0 +1,37 @@
+{
+  "name": "@ph/notification",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Candidate notifications: one logical notification per (candidate, event, source version), sent to a log sink until the WhatsApp and SMS adapters arrive",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@ph/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "drizzle"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "db:generate": "drizzle-kit generate"
+  },
+  "dependencies": {
+    "@ph/platform": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "express": "^5.3.0",
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11"
+  }
+}

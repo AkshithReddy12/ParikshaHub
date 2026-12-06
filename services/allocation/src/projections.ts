@@ -1,6 +1,8 @@
-import { NonRetryableError, type Handler } from '@ph/platform/events';
-import { eq, sql } from 'drizzle-orm';
+import type { Clock } from '@ph/platform';
+import { NonRetryableError, type Handler, type Outbox } from '@ph/platform/events';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { queueRelocation } from './app.js';
 import { allocCandidate, allocProximity, allocSettledFee, seatCounter } from './schema.js';
 
 /**
@@ -33,6 +35,14 @@ const centreShiftConfigured = z.object({
   version: z.number().int().min(1),
 });
 
+const centreCancelled = z.object({
+  examId: z.string().min(1),
+  centreCode: z.string().min(1),
+  centreShiftIds: z.array(z.string().min(1)).min(1),
+  reason: z.string(),
+  effectiveAt: z.iso.datetime({ offset: true }),
+});
+
 const proximityPublished = z.object({
   version: z.number().int().min(1),
   policy: z.record(z.string(), z.array(z.string())),
@@ -51,96 +61,135 @@ export const PROJECTED_EVENTS = [
   'payment.FeeWaived.v1',
   'catalog.CentreShiftConfigured.v1',
   'catalog.ProximityPolicyPublished.v1',
+  'catalog.CentreCancelled.v1',
 ];
 
-export const project: Handler = async (envelope, { tx }) => {
-  switch (envelope.type) {
-    case 'ApplicationSubmitted': {
-      const a = parse(submitted, envelope.type, envelope.payload);
-      const early = await tx
-        .delete(allocSettledFee)
-        .where(eq(allocSettledFee.applicationId, a.applicationId))
-        .returning();
-      await tx
-        .insert(allocCandidate)
-        .values({
-          candidateId: a.candidateId,
-          applicationId: a.applicationId,
-          examId: a.examId,
-          submittedAt: new Date(a.submittedAt),
-          districtPrefs: a.districtPrefs,
-          needsGroundFloor: a.needsGroundFloor || a.needsScribe,
-          needsScribe: a.needsScribe,
-          feeSettled: early.length > 0,
-        })
-        .onConflictDoNothing();
-      return;
-    }
-    case 'FeePaid':
-    case 'FeeWaived': {
-      const fee = parse(feeSettled, envelope.type, envelope.payload);
-      // Objection fees are not exam fees (FeeWaived is only ever for the exam fee).
-      if (fee.kind !== undefined && fee.kind !== 'EXAM_FEE') return;
-      const updated = await tx
-        .update(allocCandidate)
-        .set({ feeSettled: true })
-        .where(eq(allocCandidate.applicationId, fee.sourceId))
-        .returning({ id: allocCandidate.candidateId });
-      if (updated.length === 0 && z.uuid().safeParse(fee.sourceId).success) {
+export interface ProjectionDeps {
+  readonly outbox: Outbox;
+  readonly clock: Clock;
+}
+
+export const project =
+  (deps: ProjectionDeps): Handler =>
+  async (envelope, { tx }) => {
+    switch (envelope.type) {
+      case 'ApplicationSubmitted': {
+        const a = parse(submitted, envelope.type, envelope.payload);
+        const early = await tx
+          .delete(allocSettledFee)
+          .where(eq(allocSettledFee.applicationId, a.applicationId))
+          .returning();
         await tx
-          .insert(allocSettledFee)
-          .values({ applicationId: fee.sourceId })
+          .insert(allocCandidate)
+          .values({
+            candidateId: a.candidateId,
+            applicationId: a.applicationId,
+            examId: a.examId,
+            submittedAt: new Date(a.submittedAt),
+            districtPrefs: a.districtPrefs,
+            needsGroundFloor: a.needsGroundFloor || a.needsScribe,
+            needsScribe: a.needsScribe,
+            feeSettled: early.length > 0,
+          })
           .onConflictDoNothing();
+        return;
       }
-      return;
-    }
-    case 'CentreShiftConfigured': {
-      const c = parse(centreShiftConfigured, envelope.type, envelope.payload);
-      const values = {
-        centreShiftId: c.centreShiftId,
-        examId: c.examId,
-        districtCode: c.districtCode,
-        centreCode: c.centreCode,
-        shiftId: c.shiftId,
-        status: c.status,
-        capGeneral: c.generalSeats,
-        capGroundFloor: c.groundFloorSeats,
-        capScribe: c.scribeSlots,
-        configVersion: c.version,
-      };
-      // Full state: apply only a newer version. A capacity cut below seats already claimed fails the seat checks
-      // (invariant 2 holds) and the event goes to the DLQ for an operator.
-      await tx
-        .insert(seatCounter)
-        .values(values)
-        .onConflictDoUpdate({
-          target: seatCounter.centreShiftId,
-          set: {
-            examId: values.examId,
-            districtCode: values.districtCode,
-            centreCode: values.centreCode,
-            shiftId: values.shiftId,
-            status: values.status,
-            capGeneral: values.capGeneral,
-            capGroundFloor: values.capGroundFloor,
-            capScribe: values.capScribe,
-            configVersion: values.configVersion,
+      case 'FeePaid':
+      case 'FeeWaived': {
+        const fee = parse(feeSettled, envelope.type, envelope.payload);
+        // Objection fees are not exam fees (FeeWaived is only ever for the exam fee).
+        if (fee.kind !== undefined && fee.kind !== 'EXAM_FEE') return;
+        const updated = await tx
+          .update(allocCandidate)
+          .set({ feeSettled: true })
+          .where(eq(allocCandidate.applicationId, fee.sourceId))
+          .returning({ id: allocCandidate.candidateId });
+        if (updated.length === 0 && z.uuid().safeParse(fee.sourceId).success) {
+          await tx
+            .insert(allocSettledFee)
+            .values({ applicationId: fee.sourceId })
+            .onConflictDoNothing();
+        }
+        return;
+      }
+      case 'CentreShiftConfigured': {
+        const c = parse(centreShiftConfigured, envelope.type, envelope.payload);
+        const values = {
+          centreShiftId: c.centreShiftId,
+          examId: c.examId,
+          districtCode: c.districtCode,
+          centreCode: c.centreCode,
+          shiftId: c.shiftId,
+          status: c.status,
+          capGeneral: c.generalSeats,
+          capGroundFloor: c.groundFloorSeats,
+          capScribe: c.scribeSlots,
+          configVersion: c.version,
+        };
+        // Full state: apply only a newer version. A capacity cut below seats already claimed fails the seat checks
+        // (invariant 2 holds) and the event goes to the DLQ for an operator.
+        await tx
+          .insert(seatCounter)
+          .values(values)
+          .onConflictDoUpdate({
+            target: seatCounter.centreShiftId,
+            set: {
+              examId: values.examId,
+              districtCode: values.districtCode,
+              centreCode: values.centreCode,
+              shiftId: values.shiftId,
+              // Cancellation is final: a later capacity or venue change never makes the shift active again.
+              status: sql`CASE WHEN ${seatCounter.status} = 'CANCELLED' THEN 'CANCELLED' ELSE excluded.status END`,
+              capGeneral: values.capGeneral,
+              capGroundFloor: values.capGroundFloor,
+              capScribe: values.capScribe,
+              configVersion: values.configVersion,
+            },
+            setWhere: sql`${seatCounter.configVersion} < ${values.configVersion}`,
+          });
+        return;
+      }
+      case 'ProximityPolicyPublished': {
+        const p = parse(proximityPublished, envelope.type, envelope.payload);
+        const rows = Object.entries(p.policy).map(([districtCode, nearby]) => ({
+          version: p.version,
+          districtCode,
+          nearby,
+        }));
+        if (rows.length) await tx.insert(allocProximity).values(rows).onConflictDoNothing();
+        return;
+      }
+      case 'CentreCancelled': {
+        // FR-ALLOC-008: no new seats in the shifts, and a relocation run for the candidates seated there.
+        const c = parse(centreCancelled, envelope.type, envelope.payload);
+        const known = await tx
+          .update(seatCounter)
+          .set({ status: 'CANCELLED' })
+          .where(
+            and(
+              eq(seatCounter.examId, c.examId),
+              inArray(seatCounter.centreShiftId, c.centreShiftIds),
+            ),
+          )
+          .returning({ id: seatCounter.centreShiftId });
+        if (known.length < c.centreShiftIds.length) {
+          // The shifts' own CentreShiftConfigured has not arrived yet: retry until it has.
+          throw new Error(
+            `CentreCancelled for centre-shifts allocation does not know yet: ${c.centreShiftIds.join(', ')}`,
+          );
+        }
+        await queueRelocation(tx, deps, c.examId, {
+          centreCancelled: {
+            centreCode: c.centreCode,
+            centreShiftIds: c.centreShiftIds,
+            reason: c.reason,
+            effectiveAt: c.effectiveAt,
+            eventId: envelope.eventId,
           },
-          setWhere: sql`${seatCounter.configVersion} < ${values.configVersion}`,
         });
-      return;
+        return;
+      }
+      default:
+        throw new NonRetryableError(`allocation does not handle ${envelope.type}`);
     }
-    case 'ProximityPolicyPublished': {
-      const p = parse(proximityPublished, envelope.type, envelope.payload);
-      const rows = Object.entries(p.policy).map(([districtCode, nearby]) => ({
-        version: p.version,
-        districtCode,
-        nearby,
-      }));
-      if (rows.length) await tx.insert(allocProximity).values(rows).onConflictDoNothing();
-      return;
-    }
-    default:
-      throw new NonRetryableError(`allocation does not handle ${envelope.type}`);
-  }
-};
+  };

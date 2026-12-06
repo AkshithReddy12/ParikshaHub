@@ -8,6 +8,13 @@
       "when": 1796475135050,
       "tag": "0000_allocation",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796533419535,
+      "tag": "0001_centre_cancel",
+      "breakpoints": true
     }
   ]
 }
