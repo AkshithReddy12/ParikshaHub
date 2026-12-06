@@ -73,7 +73,7 @@ so inspecting one never drops a message. `@ph/platform/events` `declareQueue()` 
 | `cards.priority` | admitcard | card-worker (dedicated consumer and channel) | `GenerateCard` | 1 | 5 s, 30 s, 5 min | `cards.priority.dlq` | Reissues: photo change, reallocation (Scenario 5) |
 | `cards.bulk` | admitcard (release and gap checker) | card-worker | `GenerateCard` | 4 (`CARD_BULK_PREFETCH`) | 5 s, 30 s, 5 min | `cards.bulk.dlq` | Bulk release. A worker killed mid-card loses nothing: the unacked message is redelivered and overwrites the same key |
 | `scan.ingest` | scanning | ingest-worker | `IngestSheet` | 8 (`INGEST_PREFETCH`) | 5 s, 30 s, 5 min | `scan.ingest.dlq` | One job per logical sheet, sent when the sheet is first received. Corrupt image → quarantine, not retry |
-| `scoring.chunks` | evaluation | scoring-worker | `ScoreChunk` | 1 | 10 s, 1 min, 5 min | `scoring.chunks.dlq` | 1,000 sheets per chunk |
+| `scoring.chunks` | evaluation | scoring-worker | `ScoreChunk`, `Normalise` | 1 | 10 s, 1 min, 5 min | `scoring.chunks.dlq` | 1,000 sheets per chunk (`SCORING_CHUNK_SIZE`); `Normalise` once a saga's runs are complete |
 | `notify.whatsapp` | notification | whatsapp-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.whatsapp.dlq` | Token bucket in Redis |
 | `notify.sms` | notification | sms-sender | `SendNotification` | 20 | only on vendor-confirmed rejection (§4) | `notify.sms.dlq` | 100/s shared token bucket |
 | `department.delivery` | notification | department-deliverer | `DeliverRevision` | 5 | platform-clock schedule: 1 m, 5 m, 15 m, 1 h, then hourly to 72 h | `department.delivery.dlq` | Persistent pending state in DB |
@@ -200,16 +200,17 @@ photo, date of birth or ID number.
 |---|---|---|---|
 | `ManualReviewRequired` | 1.0 | `taskId, examId, shiftId, sheetId?, rollNo?, kind` (`kind = MISSING_SHEET` has no sheet) | (review queue UI) |
 | `ManualReviewResolved` | 1.0 | `taskId, sheetId, outcome, decidedBy, reason` | (history) |
-| `AnswerKeyVersionPublished` | 1.0 | `publishBatch, versions[{keyVersionId, shiftId, number, status, changedQuestions[{q, from, to, dropped}]}], reason` | (history; drives rescoring saga internally) |
+| `AnswerKeyVersionPublished` | 1.0 | `publishBatch, examId, versions[{keyVersionId, shiftId, number, status, changedQuestions[{q, from, to, dropped}]}], reason` (`from`/`to` are the accepted options, e.g. `B` or `B,D`, or `DROPPED`) | (history; the re-scoring saga runs inside evaluation) |
 | `ObjectionFiled` | 1.0 | `objectionId, candidateId, shiftId, qNo, amountPaise` | payment (creates ₹100 obligation) |
 | `ObjectionDecided` | 1.0 | `shiftId, qNo, decision, reason, objectionIds[]` | payment (refunds if upheld), notification |
-| `SheetScored` | 1.0 | `markId, sheetId, sheetSha256, candidateId, shiftId, keyVersionId, scoringRuleVersion, raw, correct, wrong, blank, droppedAwarded` | (history; merit rebuild source) |
-| `ScoringRunCompleted` | 1.0 | `runId, shiftId, keyVersionId, sheetCount` | (history) |
-| `NormalisationComputed` | 1.0 | `normalisationVersionId, examId, number, keyVersions{}, shiftStats{}, overallStats{}, ruleVersion, resultHash, marksObjectKey, reason` | results |
+| `SheetScored` | 1.0 | `markId, sheetId, sheetSha256, examId, shiftId, rollNo, keyVersionId, scoringRuleVersion, raw ("37.75"), correct, wrong, blank, droppedAwarded`. One per mark, so one per (sheet, key version) | (history; merit rebuild source) |
+| `ScoringRunCompleted` | 1.0 | `runId, examId, shiftId, keyVersionId, sheetCount` | (history) |
+| `NormalisationComputed` | 1.0 | `normalisationVersionId, examId, number, keyVersions{}, shiftStats{}, overallStats{}, ruleVersion, resultHash, marks (count), reason`; `marksObjectKey` is added (1.1) with the results service | results |
 | `MarkWithdrawn` | 1.0 | `markId, sheetId, reason` | (history). Results never applies it directly: the next `NormalisationComputed` version excludes the mark |
 
-`NormalisationComputed` points at a gzipped JSONL of normalised marks in object storage rather than carrying
-9 lakh rows; results verifies its `resultHash` after reading it.
+`NormalisationComputed` will point at a gzipped JSONL of normalised marks in object storage (`marksObjectKey`)
+rather than carry 9 lakh rows; results verifies its `resultHash` after reading it. The file is written when the results
+service that reads it is built (Scenario 12); until then the marks are in evaluation's `normalised_mark` table.
 
 ### results
 
@@ -237,7 +238,8 @@ via `outbox.addJob`), so a job is never lost between "decided" and "enqueued". J
 | `PublishAllocations` | `allocation.runs` | `runId` | queued on approval; batches commit with the run's `publish_cursor`, then `published_at` |
 | `GenerateCard` | `cards.priority` / `cards.bulk` | `candidateId, cardVersion` | Aggregate `CardJob`/`{candidateId}:v{cardVersion}`, version = send number (1 at release, +1 per gap-checker resend). The worker claims the card (`QUEUED`/`GENERATING` → `GENERATING`; a `READY`, `FAILED` or superseded card → ack and skip), writes the PDF to the deterministic key `cards/{candidateId}/v{n}.pdf`, then sets `READY`, marks the job `DONE` and adds `AdmitCardReady` in one transaction, then acks |
 | `IngestSheet` | `scan.ingest` | `sheetId` | Sent once per scan (aggregate version = `scan_no`): in the transaction that creates the logical sheet (unique key), so a resent sheet or batch queues nothing, and once more only when a rescan replaces a quarantined scan. `SheetAccepted` / `SheetQuarantined` carry the same version, so each scan has at most one outcome. The worker locks the sheet and acts only while it is `RECEIVED`: responses, `ACCEPTED` and `SheetAccepted` commit together, then the ack; a redelivery finds it `ACCEPTED` and does nothing |
-| `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | chunk status; unique mark per (sheet, key version) |
+| `ScoreChunk` | `scoring.chunks` | `runId, chunkNo` | Aggregate `ScoringChunk`/`{runId}:{chunkNo}`. The worker locks the chunk and acts only while it is `PENDING`: marks (unique per sheet and key version) and `SheetScored` events, then `DONE`, commit together before the ack. The chunk that leaves none `PENDING` (run row locked) scores any sheet the chunks missed, completes the run (`ScoringRunCompleted`) and, when its saga's runs are all complete, queues `Normalise` |
+| `Normalise` | `scoring.chunks` | `sagaId` | Aggregate `Saga`/`sagaId`. Acts only while the saga is `NORMALISING`; one normalisation of an exam at a time (advisory lock). Writes a `normalisation_version`, its `normalised_mark` rows and `NormalisationComputed`, and ends the saga `DONE`, in one transaction |
 | `SendNotification` | `notify.whatsapp` / `notify.sms` | `channelDeliveryId` | unique row; `SENDING` before call; vendor idempotency key = row id |
 | `DeliverRevision` | `department.delivery` | `deliveryId` | delivery id header; department dedups |
 | `QueryOrderStatus` | `payment.reconcile` | `orderId, attempt` (1, 2, … or `'late'`) | scheduled-job dedup key `reconcile:order:{id}:{attempt}`; answers recorded as gateway event `query:{orderId}:{status}` |

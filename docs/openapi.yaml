@@ -524,6 +524,20 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
 
   # ---------------------------------------------------------------- Results (candidate)
+  /me/marks:
+    get:
+      tags: [Results]
+      summary: My marks under every key version, and why they changed (the candidate comes from the session)
+      description: Before publication this is for the candidate's own check of the key revisions; published results come from /me/results.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exams: { type: array, items: { $ref: '#/components/schemas/MarksExplanation' } }
   /me/results:
     get:
       tags: [Results]
@@ -908,7 +922,12 @@ paths:
   /admin/answer-keys:
     post:
       tags: [Admin]
-      summary: Publish answer key versions for one or more shifts atomically
+      summary: Publish answer key versions for one or more shifts atomically (controller)
+      description: |
+        Every shift named gets a new numbered version, all in one transaction (FR-KEY-006), and a scoring run of its
+        sheets in chunks. One saga follows the runs and normalises the exam once every shift is scored against its
+        current key. Each shift lists all 150 questions, each with accepted options or `dropped: true`. A shift whose
+        key is FINAL takes no new version (409 KEY_FINAL); REVISED needs an earlier version (409 NO_KEY_TO_REVISE).
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
         required: true
@@ -916,8 +935,9 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status, reason, shifts]
+              required: [examId, status, reason, shifts]
               properties:
+                examId: { type: string }
                 status: { type: string, enum: [PROVISIONAL, REVISED, FINAL] }
                 reason: { type: string }
                 shifts:
@@ -929,6 +949,7 @@ paths:
                       shiftId: { type: string }
                       questions:
                         type: array
+                        minItems: 150
                         maxItems: 150
                         items:
                           type: object
@@ -938,7 +959,71 @@ paths:
                             accepted: { type: array, items: { type: string, enum: [A, B, C, D] } }
                             dropped: { type: boolean }
       responses:
-        '201': { description: 'Versions created; re-scoring saga started where the key changed' }
+        '201':
+          description: Versions created and their scoring runs queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  publishBatch: { type: string }
+                  sagaId: { type: string }
+                  versions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        keyVersionId: { type: string }
+                        shiftId: { type: string }
+                        number: { type: integer }
+                        status: { type: string }
+                        runId: { type: string }
+                        chunks: { type: integer }
+                        changedQuestions: { type: [array, 'null'], items: { type: integer }, description: Null for a shift's first key }
+        '409': { description: 'KEY_FINAL or NO_KEY_TO_REVISE; nothing is published for any shift' }
+    get:
+      tags: [Admin]
+      summary: Key versions of an exam's shifts, newest first, with the current version's questions (controller, board admin)
+      parameters:
+        - { name: examId, in: query, required: true, schema: { type: string } }
+        - { name: shiftId, in: query, required: false, schema: { type: string } }
+      responses:
+        '200': { description: 'OK' }
+  /admin/scoring:
+    get:
+      tags: [Admin]
+      summary: Scoring progress of an exam (controller, board admin)
+      description: Sheets by shift and state, every scoring run with its chunks done, the latest sagas, and the latest normalisation version with its statistics and result hash.
+      parameters: [{ name: examId, in: query, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: 'OK' }
+  /admin/normalisation:
+    post:
+      tags: [Admin]
+      summary: Normalise an exam again on request, e.g. after late sheets (controller)
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [examId, reason]
+              properties:
+                examId: { type: string }
+                reason: { type: string }
+      responses:
+        '202': { description: 'Saga started; follow it in GET /admin/scoring', content: { application/json: { schema: { type: object, properties: { sagaId: { type: string } } } } } }
+  /admin/marks:
+    get:
+      tags: [Admin]
+      summary: One roll number's marks and their explanation (controller, board admin)
+      parameters:
+        - { name: examId, in: query, required: true, schema: { type: string } }
+        - { name: rollNo, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 'OK', content: { application/json: { schema: { $ref: '#/components/schemas/MarksExplanation' } } } }
+        '404': { description: 'No sheet for this roll number' }
   /admin/review-tasks:
     get:
       tags: [Review]
@@ -1463,6 +1548,57 @@ components:
         status: { type: string, enum: [AWAITING_PAYMENT, PAID, UPHELD, REJECTED, CANCELLED] }
         obligationId: { type: string }
         refund: { type: [object, 'null'], properties: { status: { type: string }, amountPaise: { type: integer } } }
+    MarksExplanation:
+      type: object
+      properties:
+        examId: { type: string }
+        shiftId: { type: string }
+        rollNo: { type: string }
+        sheetState: { type: string, enum: [SCORABLE, NEEDS_REVIEW] }
+        marks:
+          type: array
+          description: One per key version the sheet was scored against, oldest first
+          items:
+            type: object
+            properties:
+              keyVersion: { type: integer }
+              keyStatus: { type: string }
+              raw: { type: string, examples: ['37.75'] }
+              correct: { type: integer }
+              wrong: { type: integer }
+              blank: { type: integer }
+              droppedAwarded: { type: integer }
+              scoringRuleVersion: { type: string }
+        revisions:
+          type: array
+          description: For each key revision, the questions that changed and what that did to this sheet
+          items:
+            type: object
+            properties:
+              fromKey: { type: integer }
+              toKey: { type: integer }
+              reason: { type: string }
+              questions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    q: { type: integer }
+                    marked: { type: string }
+                    key: { type: object, properties: { from: { type: string }, to: { type: string } } }
+                    outcome: { type: object, properties: { from: { type: string }, to: { type: string } } }
+                    change: { type: string, examples: ['+1.25'] }
+              raw: { type: object, properties: { from: { type: string }, to: { type: string }, change: { type: string } } }
+        normalised:
+          type: array
+          items:
+            type: object
+            properties:
+              normalisationVersion: { type: integer }
+              keyVersion: { type: integer }
+              raw: { type: string }
+              normalised: { type: string }
+              change: { type: string, description: Against the previous normalisation that included this sheet }
     UploadSession:
       type: object
       properties:

@@ -45,6 +45,16 @@ export function upstreamRoutes(config: GatewayConfig): UpstreamRoute[] {
     },
     // scanning: a hub's own upload sessions (the hub comes from the session)
     { prefix: '/hub/sessions', upstream: config.SCANNING_URL, access: ['HUB'] },
+    // evaluation: answer keys, scoring progress, normalisation and marks (controller; board admins may read, and the
+    // evaluation service allows writes to the controller only); a candidate's own marks (from the session)
+    ...['/admin/answer-keys', '/admin/scoring', '/admin/normalisation', '/admin/marks'].map(
+      (prefix): UpstreamRoute => ({
+        prefix,
+        upstream: config.EVALUATION_URL,
+        access: ['CONTROLLER', 'BOARD_ADMIN'],
+      }),
+    ),
+    { prefix: '/me/marks', upstream: config.EVALUATION_URL, access: candidate },
   ];
 }
 

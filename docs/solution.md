@@ -187,7 +187,7 @@ flowchart LR
 Bundling does not weaken the boundaries: inside a bundle each service keeps its own DB role and connection pool,
 its own bucket credentials, its own queues, and its own port; services still talk only through the broker and HTTP.
 Because code uses only the S3 API and connection URLs from env, moving to RDS, S3, Amazon MQ or ElastiCache later is a
-configuration change (operations.md §8). Details, sizing and cost are in [operations.md](operations.md).
+configuration change (operations.md §9). Details, sizing and cost are in [operations.md](operations.md).
 
 ## 4. Service and worker boundaries
 
@@ -382,7 +382,7 @@ Short ADRs. Each: context → decision → consequences.
      audited. A real production deployment sets it to false.
 - **Why not RDS + S3, or ECS.** For a demo they add cost and set-up without changing what is being demonstrated.
   Because storage is S3-API-only and every connection comes from env, they remain a configuration change, not a code
-  change (operations.md §8).
+  change (operations.md §9).
 - **Consequences.** Data durability rests on the EBS volume and its snapshots; the demo has no high availability and
   cannot carry the brief's full load. The load test runs locally and the operations document extrapolates. Killing one
   worker on the demo means restarting the `workers` bundle; the per-worker kill and scale demonstrations
@@ -400,7 +400,9 @@ _TODO — updated as each scenario lands._
 | 4 | Card worker killed halfway: no card missing, none generated twice | done | `services/admitcard/src/admitcard.int.test.ts` (worker killed at the 15th of 30 cards, duplicate job, lost job resent by the gap checker, own card only, bad photo), `services/admitcard/src/render.test.ts` (deterministic PDF, QR token), `tests/e2e/scenario4-cards.e2e.test.ts` (whole stack) | — |
 | 5–6 | | not started | | |
 | 7 | Upload breaks and resumes; batch uploaded twice: sheets = manifest, no duplicate sheet or scoring job | done | `services/scanning/src/scanning.int.test.ts` (upload cut and resumed, batch twice under the same and a new id, another image for a sheet, wrong checksums and another hub, ingest worker killed halfway, duplicate job, corrupt image quarantined), `services/scanning/src/omr.test.ts`, `tests/e2e/scenario7-scanning.e2e.test.ts` (whole stack) | — |
-| 8–18 | | not started | | |
+| 8–9 | | not started | | |
+| 10 | Revised key (3 answers changed, 1 dropped): the shift re-scored once against the new version, normalisation recomputed, each candidate's explanation lists the 4 questions and the mark change | done | `services/evaluation/src/scoring.test.ts` (marking rules, changed questions, normalisation arithmetic against hand-worked and floating-point values), `services/evaluation/src/evaluation.int.test.ts` (3 shifts of 30 sheets: provisional keys published together, revision of one shift with the scoring worker killed halfway, duplicate chunk job, normalisation versions, every S1 candidate's explanation, a late sheet, refusals), `tests/e2e/scenario10-keys.e2e.test.ts` (whole stack: hub upload → ingest → evaluation → scoring-worker) | — |
+| 11–18 | | not started | | |
 
 ## 9. Known bugs and limitations
 
@@ -421,6 +423,14 @@ _TODO — updated as each scenario lands._
   optical mark recognition, manual review of unreadable sheets (FR-SCAN-006), attendance and `MISSING_SHEET_SUSPECTED`
   are not built. Hubs sign in like other roles (a HUB session), not with an `X-Hub-Key`, and share the gateway's
   general rate limit, which a busy hub would exceed.
+- Evaluation (Scenario 10): sized from a 90-sheet sample (operations.md §5). Objections (Scenario 9), manual review of
+  unreadable sheets (Scenario 8: they wait as `NEEDS_REVIEW`, unscored), attendance and the per-shift normalisation
+  gate on open review and attendance (FR-SCORE-007) are not built: a normalisation covers the scorable sheets that are
+  in. A mark the scanner could not tell (`?`) on a readable sheet counts as blank until review exists. One sheet per
+  roll number per shift (a second serial is ignored). `NormalisationComputed` carries the statistics and hash but not
+  yet the marks file (`marksObjectKey` comes with the results service). A sheet arriving after the last normalisation
+  is scored at once but is only normalised by the next key publication or `POST /admin/normalisation`. A normalisation
+  writes all of its `normalised_mark` rows in one transaction (9 lakh rows for a full exam; not tried at that size).
 
 ## 10. Use of AI
 
